@@ -263,6 +263,74 @@ def configure(data, music, options):
     (data / "app_data.json").write_text(json.dumps(state), encoding="utf8")
 
 
+def report_residency(proc):
+    """Outside the timing window, count private resident pages, not reservations.
+
+    Only inspect the address map of the fixture we launched. Do not read page
+    contents, emit addresses or infer owners from region sizes.
+    """
+    class Region(c.Structure):
+        _fields_ = [
+            ("start", c.c_size_t), ("base", c.c_size_t), ("protection", w.DWORD),
+            ("partition", w.WORD), ("size", c.c_size_t), ("state", w.DWORD),
+            ("access", w.DWORD), ("kind", w.DWORD),
+        ]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.VirtualQueryEx.argtypes = [w.HANDLE, c.c_size_t, w.LPVOID, c.c_size_t]
+    kernel.VirtualQueryEx.restype = c.c_size_t
+    kernel.K32QueryWorkingSetEx.argtypes = [w.HANDLE, w.LPVOID, w.DWORD]
+    # PROCESS_QUERY_INFORMATION. Neither changing the WS nor reading memory
+    # with ReadProcessMemory is required.
+    if not proc.is_running() or c.sizeof(w.HANDLE) != 8:
+        raise RuntimeError("Residency reporting requires live x64 benchmark processes")
+    handle = kernel.OpenProcess(0x400, False, proc.pid)
+    if not handle:
+        raise c.WinError(c.get_last_error())
+    by_kind = {0x20000: 0, 0x40000: 0, 0x1000000: 0}
+    allocations = {}
+    cursor, region = 0, Region()
+    page_size = 4096  # Windows x64 base pages
+    try:
+        while kernel.VirtualQueryEx(handle, cursor, c.byref(region), c.sizeof(region)):
+            cursor = region.start + region.size
+            if region.state == 0x10000:  # MEM_FREE
+                continue
+            stats = allocations.setdefault(region.base, [0, 0, 0])
+            stats[0] += region.size
+            if region.state != 0x1000:  # MEM_COMMIT
+                continue
+            stats[1] += region.size
+            if region.access & 0x101:  # Guard and no-access pages
+                continue
+            for start in range(region.start, cursor, 4096 * page_size):
+                n = min(4096, (cursor - start) // page_size)
+                # PSAPI_WORKING_SET_EX_INFORMATION is a pointer and a flags word.
+                buf = (c.c_size_t * (n * 2))()
+                buf[::2] = range(start, start + n * page_size, page_size)
+                if not kernel.K32QueryWorkingSetEx(handle, buf, c.sizeof(buf)):
+                    raise c.WinError(c.get_last_error())
+                # Valid (bit 0) and not shared (bit 15), including modified
+                # image pages that VirtualQueryEx still classifies as MEM_IMAGE.
+                private = sum((flags & 0x8001) == 1 for flags in buf[1::2]) * page_size
+                stats[2] += private
+                by_kind[region.kind] += private
+        if c.get_last_error() != 87:  # ERROR_INVALID_PARAMETER past the last region
+            raise c.WinError(c.get_last_error())
+    finally:
+        kernel.CloseHandle(handle)
+    mib = lambda value: round(value / 2**20, 3)
+    print("GUI private resident MiB", dict(zip(
+        ("MEM_PRIVATE", "MEM_MAPPED", "MEM_IMAGE"), map(mib, by_kind.values()))),
+        "total", mib(sum(by_kind.values())), "psutil", mib(proc.memory_full_info().uss))
+    print("Top GUI allocations, span / committed / private resident MiB",
+          [tuple(map(mib, stats)) for stats in
+           sorted(allocations.values(), key=lambda row: -row[2])[:12]])
+
+
 def report_gpu(pid):
     # A one-time WDDM snapshot outside the CPU measurement interval. Adapter
     # usage may overlap residency. Never add GPU usage to the process tree.
@@ -329,6 +397,8 @@ def measure_one(exe, data, sample, options, output, sampler):
         print("Final private WS MiB", [
             (child.name(), round(values[0] / 2**20, 3)) for child, values in rows.items()
         ])
+        if options.residency:
+            report_residency(proc)
         if options.gpu:
             report_gpu(proc.pid)
         if options.resize_check:
@@ -403,6 +473,8 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--warm-library", action="store_true", help="Clone a pre-scanned library")
     parser.add_argument("--gpu", action="store_true", help="Query WDDM after each interval")
+    parser.add_argument("--residency", action="store_true",
+                        help="Cross-check x64 GUI private residency page by page after each interval")
     parser.add_argument("--page", choices=("albums", "tracks"), default="albums")
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--seconds", type=int, default=60)

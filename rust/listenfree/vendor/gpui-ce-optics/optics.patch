@@ -68,6 +68,196 @@ index 30675a1..c142f46 100644
      /// Schedules the given function to be run at the end of the current effect cycle, allowing entities
      /// that are currently on the stack to be returned to the app.
      pub fn defer_in(
+diff --git a/crates/gpui/src/assets.rs b/crates/gpui/src/assets.rs
+index cb8b47e..d82e027 100644
+--- a/crates/gpui/src/assets.rs
++++ b/crates/gpui/src/assets.rs
+@@ -46,6 +46,37 @@ pub struct RenderImage {
+     /// The scale factor of this image on render.
+     pub(crate) scale_factor: f32,
+     data: SmallVec<[Frame; 1]>,
++    upload: Option<Box<UploadFrame>>,
++}
++
++// A single large, static image. The first atlas miss moves the worker's
++// decoded buffer into the upload. A second atlas or a device reset can
++// rebuild it from the same immutable source. Explicit CPU readers pin the
++// pixels instead, preserving the lifetime of as_bytes() references.
++struct UploadFrame {
++    size: Size<DevicePixels>,
++    delay: Delay,
++    initial: parking_lot::Mutex<Option<Vec<u8>>>,
++    pinned: std::sync::OnceLock<Vec<u8>>,
++    restore: Box<dyn Fn() -> Result<image::RgbaImage> + Send + Sync>,
++}
++
++impl UploadFrame {
++    fn take(&self) -> Result<Cow<'_, [u8]>> {
++        if let Some(pixels) = self.pinned.get() {
++            return Ok(Cow::Borrowed(pixels));
++        }
++        if let Some(pixels) = self.initial.lock().take() {
++            return Ok(Cow::Owned(pixels));
++        }
++        let pixels = (self.restore)()?;
++        let (w, h) = pixels.dimensions();
++        anyhow::ensure!(
++            self.size == size(w.into(), h.into()),
++            "restored frame size changed"
++        );
++        Ok(Cow::Owned(pixels.into_raw()))
++    }
+ }
+
+ impl PartialEq for RenderImage {
+@@ -65,11 +96,63 @@ impl RenderImage {
+             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+             scale_factor: 1.0,
+             data: data.into(),
++            upload: None,
++        }
++    }
++
++    /// A static BGRA frame whose CPU buffer may be released after upload.
++    /// The restore callback must reproduce the same pixels from memory,
++    /// without accessing paths, mutable application state or the network.
++    pub fn new_recoverable(
++        frame: Frame,
++        restore: impl Fn() -> Result<image::RgbaImage> + Send + Sync + 'static,
++    ) -> Self {
++        let mut image = Self::new(SmallVec::new());
++        let (w, h) = frame.buffer().dimensions();
++        image.upload = Some(Box::new(UploadFrame {
++            size: size(w.into(), h.into()),
++            delay: frame.delay(),
++            initial: parking_lot::Mutex::new(Some(frame.into_buffer().into_raw())),
++            pinned: Default::default(),
++            restore: Box::new(restore),
++        }));
++        image
++    }
++
++    /// Release a derived, CPU-only source after its consumer has finished.
++    /// Exclusive access guarantees no outstanding pixel slices. Frames
++    /// without an in-memory recovery recipe are always kept.
++    pub fn discard_recoverable_pixels(&mut self) {
++        if let Some(upload) = &mut self.upload {
++            upload.initial.get_mut().take();
++            upload.pinned.take();
+         }
+     }
+
++    pub(crate) fn atlas_bytes(&self, frame_index: usize) -> Result<Cow<'_, [u8]>> {
++        if let Some(upload) = &self.upload {
++            anyhow::ensure!(frame_index == 0, "invalid static frame index");
++            return upload.take();
++        }
++        self.as_bytes(frame_index)
++            .map(Cow::Borrowed)
++            .ok_or_else(|| anyhow::anyhow!("invalid frame index"))
++    }
++
+     /// Convert this image into a byte slice.
+     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
++        if let Some(upload) = &self.upload {
++            if frame_index != 0 {
++                return None;
++            }
++            if let Some(pixels) = upload.pinned.get() {
++                return Some(pixels);
++            }
++            match upload.take().ok()? {
++                Cow::Borrowed(bytes) => return Some(bytes),
++                Cow::Owned(bytes) => return Some(upload.pinned.get_or_init(|| bytes)),
++            }
++        }
+         self.data
+             .get(frame_index)
+             .map(|frame| frame.buffer().as_raw().as_slice())
+@@ -77,6 +160,11 @@ impl RenderImage {
+
+     /// Get the size of this image, in pixels.
+     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
++        if frame_index == 0
++            && let Some(upload) = &self.upload
++        {
++            return upload.size;
++        }
+         self.data
+             .get(frame_index)
+             .map(|frame| {
+@@ -94,6 +182,11 @@ impl RenderImage {
+
+     /// Get the delay of this frame from the previous
+     pub fn delay(&self, frame_index: usize) -> Delay {
++        if frame_index == 0
++            && let Some(upload) = &self.upload
++        {
++            return upload.delay;
++        }
+         self.data
+             .get(frame_index)
+             .map(|frame| frame.delay())
+@@ -102,7 +195,7 @@ impl RenderImage {
+
+     /// Get the number of frames for this image.
+     pub fn frame_count(&self) -> usize {
+-        self.data.len()
++        self.data.len() + usize::from(self.upload.is_some())
+     }
+ }
+
+@@ -110,7 +203,7 @@ impl fmt::Debug for RenderImage {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("ImageData")
+             .field("id", &self.id)
+-            .field("size", &self.data.first().map(|f| f.buffer().dimensions()))
++            .field("size", &self.size(0))
+             .finish()
+     }
+ }
+@@ -120,6 +213,41 @@ mod tests {
+     use super::*;
+     use smallvec::SmallVec;
+
++    #[test]
++    fn atlas_moves_pixels_once_then_restores_without_holding_an_extra_copy() {
++        let restores = std::sync::Arc::new(AtomicUsize::new(0));
++        let count = restores.clone();
++        let mut img =
++            RenderImage::new_recoverable(Frame::new(image::RgbaImage::new(5, 7)), move || {
++                count.fetch_add(1, SeqCst);
++                Ok(image::RgbaImage::new(5, 7))
++            });
++        assert!(matches!(img.atlas_bytes(0).unwrap(), Cow::Owned(_)));
++        assert_eq!(restores.load(SeqCst), 0);
++        assert!(img.upload.as_ref().unwrap().initial.lock().is_none());
++        assert_eq!(img.atlas_bytes(0).unwrap().len(), 140);
++        assert_eq!(restores.load(SeqCst), 1);
++        assert_eq!(img.as_bytes(0).unwrap().len(), 140);
++        assert!(matches!(img.atlas_bytes(0).unwrap(), Cow::Borrowed(_)));
++        assert_eq!(restores.load(SeqCst), 2);
++        img.discard_recoverable_pixels();
++        assert!(img.atlas_bytes(1).is_err());
++        assert_eq!(img.frame_count(), 1);
++        assert_eq!(img.size(0), size(5u32.into(), 7u32.into()));
++        assert_eq!(img.atlas_bytes(0).unwrap().len(), 140);
++        assert_eq!(restores.load(SeqCst), 3);
++    }
++
++    #[test]
++    fn invalid_restoration_cannot_reach_an_upload() {
++        let mut img = RenderImage::new_recoverable(Frame::new(image::RgbaImage::new(5, 7)), || {
++            Ok(image::RgbaImage::new(7, 5))
++        });
++        img.discard_recoverable_pixels();
++        assert!(img.atlas_bytes(0).is_err());
++        assert!(img.as_bytes(0).is_none());
++    }
++
+     #[test]
+     fn empty_render_image_does_not_panic() {
+         let image = RenderImage::new(SmallVec::new());
 diff --git a/crates/gpui/src/color.rs b/crates/gpui/src/color.rs
 index 4b713f0..7553562 100644
 --- a/crates/gpui/src/color.rs
@@ -874,7 +1064,7 @@ index 63fb973..41fc2ee 100644
                          BackgroundTag::LinearGradient => color
                              .colors
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index dfacb4f..ed9744c 100644
+index dfacb4f..25529ab 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -1070,6 +1070,88 @@ enum InputModality {
@@ -1615,7 +1805,19 @@ index dfacb4f..ed9744c 100644
  
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
-@@ -4595,10 +5102,17 @@ impl Window {
+@@ -4540,10 +5047,7 @@ impl Window {
+             .get_or_insert_with(&params.into(), &mut || {
+                 Ok(Some((
+                     data.size(frame_index),
+-                    Cow::Borrowed(
+-                        data.as_bytes(frame_index)
+-                            .expect("It's the caller's job to pass a valid frame index"),
+-                    ),
++                    data.atlas_bytes(frame_index)?,
+                 )))
+             })?
+             .expect("Callback above only returns Some");
+@@ -4595,10 +5099,17 @@ impl Window {
              .clamp_radii_for_quad_size(visible_bounds.size)
              .scale(self.scale_factor());
          let opacity = self.element_opacity();
@@ -3140,19 +3342,21 @@ index 4d93b0a..90d2338 100644
              "path_rasterization",
              "path_sprite",
 diff --git a/crates/gpui_windows/src/directx_atlas.rs b/crates/gpui_windows/src/directx_atlas.rs
-index 6238699..e28f047 100644
+index 6238699..fa79b08 100644
 --- a/crates/gpui_windows/src/directx_atlas.rs
 +++ b/crates/gpui_windows/src/directx_atlas.rs
-@@ -3,7 +3,8 @@ use etagere::BucketedAtlasAllocator;
+@@ -3,8 +3,9 @@ use etagere::BucketedAtlasAllocator;
  use parking_lot::Mutex;
  use windows::Win32::Graphics::{
      Direct3D11::{
 -        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+-        ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
 +        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
-+        D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
-         ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
++        D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, ID3D11Device, ID3D11DeviceContext,
++        ID3D11ShaderResourceView, ID3D11Texture2D,
      },
      Dxgi::Common::*,
+ };
 @@ -28,7 +29,8 @@ struct DirectXAtlasState {
  struct DirectXAtlasTexture {
      id: AtlasTextureId,
@@ -3219,15 +3423,34 @@ index 6238699..e28f047 100644
          texture.allocate(size)
      }
 
-@@ -155,6 +188,7 @@ impl DirectXAtlasState {
+@@ -155,10 +188,23 @@ impl DirectXAtlasState {
          &mut self,
          min_size: Size<DevicePixels>,
          kind: AtlasTextureKind,
 +        initial: Option<&[u8]>,
      ) -> Option<&mut DirectXAtlasTexture> {
-         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-             width: DevicePixels(1024),
-@@ -166,7 +200,11 @@ impl DirectXAtlasState {
+-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+-            width: DevicePixels(1024),
+-            height: DevicePixels(1024),
++        // Start each kind with a small page. Larger glyph sets and grids
++        // grow onto the usual 1024px pages to preserve batching.
++        let first = match kind {
++            AtlasTextureKind::Monochrome => &self.monochrome_textures,
++            AtlasTextureKind::Polychrome => &self.polychrome_textures,
++            AtlasTextureKind::Subpixel => &self.subpixel_textures,
++        }
++        .textures
++        .iter()
++        .flatten()
++        .all(|t| t.allocator.is_none());
++        let side = if first && min_size.width.0 <= 512 && min_size.height.0 <= 512 {
++            512
++        } else {
++            1024
+         };
+         // Max texture size for DirectX. See:
+         // https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits
+@@ -166,7 +212,14 @@ impl DirectXAtlasState {
              width: DevicePixels(16384),
              height: DevicePixels(16384),
          };
@@ -3235,12 +3458,15 @@ index 6238699..e28f047 100644
 +        let size = if initial.is_some() {
 +            min_size
 +        } else {
-+            min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE)
++            min_size.min(&MAX_ATLAS_SIZE).max(&Size {
++                width: DevicePixels(side),
++                height: DevicePixels(side),
++            })
 +        };
          let pixel_format;
          let bind_flag;
          let bytes_per_pixel;
-@@ -197,27 +235,38 @@ impl DirectXAtlasState {
+@@ -197,27 +250,38 @@ impl DirectXAtlasState {
                  Count: 1,
                  Quality: 0,
              },
@@ -3286,7 +3512,7 @@ index 6238699..e28f047 100644
          let view = unsafe {
              let mut view = None;
              self.device
-@@ -225,13 +274,16 @@ impl DirectXAtlasState {
+@@ -225,13 +289,16 @@ impl DirectXAtlasState {
                  .ok()?;
              [view]
          };
@@ -3304,7 +3530,7 @@ index 6238699..e28f047 100644
              texture,
              view,
              live_atlas_keys: 0,
-@@ -262,7 +314,10 @@ impl DirectXAtlasState {
+@@ -262,7 +329,10 @@ impl DirectXAtlasState {
 
  impl DirectXAtlasTexture {
      fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
@@ -3316,7 +3542,7 @@ index 6238699..e28f047 100644
          let tile = AtlasTile {
              texture_id: self.id,
              tile_id: allocation.id.into(),
-@@ -389,6 +444,39 @@ mod tests {
+@@ -389,14 +459,64 @@ mod tests {
              .expect("callback returns Some")
      }
 
@@ -3353,11 +3579,37 @@ index 6238699..e28f047 100644
 +        );
 +    }
 +
++    #[test]
++    fn first_page_is_small_and_larger_sprites_can_grow() {
++        let Some(atlas) = create_atlas() else { return };
++        for (i, side, expected) in [(101, 64, 512), (102, 700, 1024)] {
++            let size = Size {
++                width: DevicePixels(side),
++                height: DevicePixels(side),
++            };
++            let tile = insert_tile(&atlas, &make_image_key(i), size);
++            let state = atlas.0.lock();
++            let mut desc = D3D11_TEXTURE2D_DESC::default();
++            unsafe { state.texture(tile.texture_id).texture.GetDesc(&mut desc) };
++            assert_eq!((desc.Width, desc.Height), (expected, expected));
++        }
++    }
++
      #[test]
      fn test_remove_deallocates_tile_space_for_reuse() {
          let Some(atlas) = create_atlas() else {
+             return;
+         };
+
++        // Force the normal 1024px page and leave room for the 700px tile.
+         let small = Size {
+-            width: DevicePixels(64),
++            width: DevicePixels(600),
+             height: DevicePixels(64),
+         };
+         let big = Size {
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ba71c34..cde034d 100644
+index ba71c34..4cbef0d 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -1,13 +1,14 @@
@@ -3384,7 +3636,7 @@ index ba71c34..cde034d 100644
      })
  }
  
-@@ -96,74 +98,117 @@ struct DirectXResources {
+@@ -96,74 +98,427 @@ struct DirectXResources {
      render_target: Option<ID3D11Texture2D>,
      render_target_view: Option<ID3D11RenderTargetView>,
 
@@ -3468,9 +3720,15 @@ index ba71c34..cde034d 100644
 +    // Only needed on drivers without a shader-readable swap chain.
 +    fallback: Scratch<ColorTarget>,
 +    blur: OnceLock<BlurResources>,
-+    reported: Option<(bool, usize, bool, bool, bool)>,
-+}
-+
++    last_tall_blur: Option<Instant>,
++    reported: Option<(bool, usize, bool, u32, bool)>,
+ }
+
+-/// Offscreen render targets used by the blur filters. The scene is rendered into `scene_color`
+-/// (so filters can sample it), `ping`/`pong` are half-resolution scratch for the separable
+-/// gaussian, and `groups` isolate content-filter (`filter`) subtrees — one per nesting level
+-/// (indexed by isolation depth), up to [`MAX_FILTER_DEPTH`], so nested content blurs isolate
+-/// correctly; deeper nests render inline.
 +impl FrameScratch {
 +    fn finish(&mut self, now: Instant, width: u32, height: u32, direct: bool) {
 +        self.paths.expire(now);
@@ -3483,22 +3741,18 @@ index ba71c34..cde034d 100644
 +        let fallback = self.fallback.value.is_some();
 +        let blur = self.blur.get();
 +        let glass = blur.is_some_and(|b| b.glass_capture.get().is_some());
-+        let state = (paths, groups, fallback, blur.is_some(), glass);
++        let rows = blur.map_or(0, |b| b.rows);
++        let state = (paths, groups, fallback, rows, glass);
 +        if self.reported != Some(state) {
 +            self.reported = Some(state);
 +            log::info!(
-+                "[dx] targets {width}x{height} shader_input={direct} fallback={fallback} paths={paths} groups={groups} blur={} glass={glass}",
++                "[dx] targets {width}x{height} shader_input={direct} fallback={fallback} paths={paths} groups={groups} blur={} glass={glass} rows={rows}",
 +                blur.is_some()
 +            );
 +        }
 +    }
- }
-
--/// Offscreen render targets used by the blur filters. The scene is rendered into `scene_color`
--/// (so filters can sample it), `ping`/`pong` are half-resolution scratch for the separable
--/// gaussian, and `groups` isolate content-filter (`filter`) subtrees — one per nesting level
--/// (indexed by isolation depth), up to [`MAX_FILTER_DEPTH`], so nested content blurs isolate
--/// correctly; deeper nests render inline.
++}
++
 +// Scissored blur uses two half-resolution textures, plus the original
 +// downsample for optical filters. Projection alone needs none of these.
  struct BlurResources {
@@ -3519,12 +3773,13 @@ index ba71c34..cde034d 100644
 -    groups: Vec<ID3D11Texture2D>,
 -    group_rtvs: Vec<Option<ID3D11RenderTargetView>>,
 -    group_srvs: Vec<Option<ID3D11ShaderResourceView>>,
++    rows: u32,
 +    ping: ColorTarget,
 +    pong: ColorTarget,
 +    glass_capture: OnceLock<ColorTarget>,
  }
 
- impl BlurResources {
+-impl BlurResources {
 -    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
 -        let half_w = (width / 2).max(1);
 -        let half_h = (height / 2).max(1);
@@ -3540,7 +3795,313 @@ index ba71c34..cde034d 100644
 -            groups.push(group);
 -            group_rtvs.push(group_rtv);
 -            group_srvs.push(group_srv);
--        }
++// Reuse the blur ping target *between* blur passes, at 1:1 resolution.
++// An isolated projected layer only samples its source rectangle plus the
++// bilinear apron. Do not alias any group with a nested filter or a batch
++// that needs its own intermediate target. Scene markers are in draw order.
++fn projection_scratch_fits(scene: &Scene, width: u32, height: u32) -> bool {
++    let markers = &scene.filter_boundaries;
++    if markers.is_empty()
++        || markers.len() % 2 != 0
++        || scene.backdrop_filters.is_empty()
++        || !scene.paths.is_empty()
++        || !scene.surfaces.is_empty()
++        || !scene.dioramas.is_empty()
++        || width % 2 != 0
++        || height % 2 != 0
++    {
++        return false;
++    }
++    let mut filters = scene.backdrop_filters.iter().peekable();
++    for pair in markers.chunks_exact(2) {
++        let (start, end) = (&pair[0], &pair[1]);
++        let (Some(a), Some(b)) = (start.projection, end.projection) else {
++            return false;
++        };
++        if !start.is_start || end.is_start || a.source != b.source {
++            return false;
++        }
++        let [_, _, w, h] = a.clear_rect(width, height);
++        if w == 0
++            || h == 0
++            || w > width / 2
++            || h > height / 2
++            || a.source.left().0 < 1.0
++            || a.source.top().0 < 1.0
++            || a.source.right().0 > width as f32 - 1.0
++            || a.source.bottom().0 > height as f32 - 1.0
++        {
++            return false;
++        }
++        while filters.next_if(|f| f.order < start.order).is_some() {}
++        if filters.peek().is_some_and(|f| f.order <= end.order) {
++            return false;
++        }
++    }
++    true
++}
++
++// Cover cards and their reflections are normally staged around a common
++// center. Use the union so every projection can bind the same constants.
++fn projection_rect(scene: &Scene, width: u32, height: u32) -> Option<[u32; 4]> {
++    if !projection_scratch_fits(scene, width, height) {
++        return None;
++    }
++    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
++    for marker in scene.filter_boundaries.iter().step_by(2) {
++        let [x, y, w, h] = marker.projection?.clear_rect(width, height);
++        left = left.min(x);
++        top = top.min(y);
++        right = right.max(x + w);
++        bottom = bottom.max(y + h);
++    }
++    let (w, h) = (right - left, bottom - top);
++    (w <= width / 2 && h <= height / 2).then_some([left, top, w, h])
++}
++
++fn glass_padding(blur_radius: f32, glass: [f32; 4]) -> f32 {
++    blur_radius * 3.0 + glass[1] + 2.0
++}
++
++fn filter_rows(bounds: Bounds<ScaledPixels>, padding: f32, height: u32) -> (i32, i32) {
++    let top = ((bounds.origin.y.0 - padding) * 0.5).floor() as i32;
++    let bottom = ((bounds.origin.y.0 + bounds.size.height.0 + padding) * 0.5).ceil() as i32;
++    (top.clamp(0, height as i32), bottom.clamp(0, height as i32))
++}
++
++// A tall, narrow ordinary backdrop can be stored transposed. Include the
++// whole kernel plus bilinear neighbours on every side. Keep the origin
++// signed so sampling the original full-size source still wraps at the edges.
++fn transposed_panel(bounds: Bounds<ScaledPixels>, radius: f32, columns: u32) -> Option<[i32; 4]> {
++    let pad = (radius * 1.5).ceil() + 2.0;
++    let x = (bounds.left().0 * 0.5).floor() - pad;
++    let y = (bounds.top().0 * 0.5).floor() - pad;
++    let w = (bounds.right().0 * 0.5).ceil() + pad - x;
++    let h = (bounds.bottom().0 * 0.5).ceil() + pad - y;
++    if !(0.0 < w && w < h && h <= columns as f32) {
++        return None;
++    }
++    Some([x as i32, y as i32, h as i32, w as i32])
++}
++
++// Allocate only a band when every optical scissor and the staging rectangle
++// fit. Keep the 2:1 sampling grid even when swapping the storage axes.
++fn compact_rows(scene: &Scene, columns: u32, full: u32, stage: [u32; 4]) -> u32 {
++    let mut longest = 0;
++    let mut edge = 0;
++    for filter in &scene.backdrop_filters {
++        let radius = max_blur_radius(&filter.filters);
++        if radius <= 0.0 {
++            continue;
++        }
++        let Some(glass) = filter
++            .filters
++            .iter()
++            .find_map(ScaledFilter::glass_parameters)
++        else {
++            let Some([_, _, _, rows]) = transposed_panel(filter.bounds, radius, columns) else {
++                return full;
++            };
++            longest = longest.max(rows as u32);
++            continue;
++        };
++        if glass[3] <= 0.5 {
++            return full;
++        }
++        let padding = glass_padding(radius, glass);
++        let (top, bottom) = filter_rows(filter.bounds, padding, full);
++        longest = longest.max((bottom - top).max(0) as u32);
++        if top == 0 || bottom == full as i32 {
++            edge = edge.max(((padding * 0.5).ceil() as u32).min(full));
++        }
++    }
++    // The linear sampler wraps. Keep both ends of the horizontal pass
++    // intact for vertical taps overhanging the top or bottom of the window.
++    stage[3]
++        .max(longest + 2 * edge)
++        .next_multiple_of(64)
++        .min(full)
++}
++
++impl FrameScratch {
++    fn plan_blur(
++        &mut self,
++        now: Instant,
++        device: &ID3D11Device,
++        width: u32,
++        full: u32,
++        needed: u32,
++    ) -> Result<()> {
++        if needed == full {
++            self.last_tall_blur = Some(now);
+         }
++        if let Some(blur) = self.blur.get() {
++            if blur.rows >= needed {
++                if blur.rows < full
++                    || full - needed < 128
++                    || self
++                        .last_tall_blur
++                        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
++                {
++                    return Ok(());
++                }
++            } else {
++                // On growth use the full height once, with hysteresis for
++                // transient overlays and resizing animations.
++                self.last_tall_blur = Some(now);
++                self.blur = OnceLock::from(BlurResources::new(device, width, full)?);
++                return Ok(());
++            }
++        }
++        self.blur = OnceLock::from(BlurResources::new(device, width, needed)?);
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod projection_tests {
++    use super::{
++        compact_rows, filter_rows, projection_rect, projection_scratch_fits, transposed_panel,
++    };
++    use gpui::{
++        BackdropFilter, Bounds, FilterBoundary, LayerProjection, ScaledFilter, ScaledPixels, Scene,
++        point, size,
++    };
++
++    #[test]
++    fn transposed_sidebar_keeps_full_kernel_and_requires_room_for_both_edges() {
++        let panel = Bounds::new(
++            point(ScaledPixels(0.0), ScaledPixels(0.0)),
++            size(ScaledPixels(324.0), ScaledPixels(1600.0)),
++        );
++        assert_eq!(
++            transposed_panel(panel, 7.5, 1280),
++            Some([-14, -14, 828, 190])
++        );
++        assert_eq!(transposed_panel(panel, 7.5, 827), None);
++        let mut scene = Scene::default();
++        let mut ordinary = BackdropFilter {
++            order: 1,
++            bounds: panel,
++            content_mask: Default::default(),
++            corner_radii: Default::default(),
++            filters: Default::default(),
++            opacity: 1.0,
++        };
++        ordinary.filters.push(ScaledFilter::Blur(ScaledPixels(7.5)));
++        scene.backdrop_filters.push(ordinary);
++        assert_eq!(compact_rows(&scene, 1280, 800, [10, 10, 415, 496]), 512);
++        assert_eq!(compact_rows(&scene, 827, 800, [10, 10, 415, 496]), 800);
++    }
++
++    #[test]
++    fn glass_band_includes_fractional_edges_kernel_and_projection() {
++        let mut scene = Scene::default();
++        let bounds = Bounds::new(
++            point(ScaledPixels(14.0), ScaledPixels(200.25)),
++            size(ScaledPixels(400.0), ScaledPixels(100.75)),
++        );
++        // 3 * 24 + 8 + 2 = 82 pixels on each side of the panel.
++        assert_eq!(filter_rows(bounds, 82.0, 800), (59, 192));
++        assert_eq!(filter_rows(bounds, 800.0, 300), (0, 300));
++        let mut filter = BackdropFilter {
++            order: 1,
++            bounds,
++            content_mask: Default::default(),
++            corner_radii: Default::default(),
++            filters: Default::default(),
++            opacity: 1.0,
++        };
++        filter.filters.push(ScaledFilter::LiquidGlass {
++            blur: ScaledPixels(24.0),
++            edge: ScaledPixels(12.0),
++            thickness: ScaledPixels(8.0),
++            reflection: 0.5,
++            light_x: 0.0,
++        });
++        scene.backdrop_filters.push(filter);
++        assert_eq!(compact_rows(&scene, 1280, 800, [0, 0, 320, 100]), 192);
++        assert_eq!(compact_rows(&scene, 1280, 800, [0, 0, 320, 491]), 512);
++        assert_eq!(compact_rows(&scene, 1280, 500, [0, 0, 320, 491]), 500);
++        scene.backdrop_filters[0].bounds.origin.y = ScaledPixels(1.0);
++        // 92 rows touching the top, plus 41 protected rows at each end.
++        assert_eq!(compact_rows(&scene, 1280, 800, [0, 0, 320, 80]), 192);
++        scene.backdrop_filters[0].filters[0] = ScaledFilter::Blur(ScaledPixels(24.0));
++        assert_eq!(compact_rows(&scene, 1280, 800, [0, 0, 320, 100]), 800);
++    }
++
++    #[test]
++    fn projection_reuses_a_target_only_between_filters_and_with_an_apron() {
++        let mut scene = Scene::default();
++        let projection = LayerProjection {
++            source: Bounds::new(
++                point(ScaledPixels(30.0), ScaledPixels(40.0)),
++                size(ScaledPixels(96.0), ScaledPixels(86.0)),
++            ),
++            source_center: Default::default(),
++            destination_center: Default::default(),
++            sin_y: 0.0,
++            cos_y: 1.0,
++            distance: 800.0,
++            flip_y: true,
++            fade_region: [0.0; 4],
++        };
++        let group = FilterBoundary {
++            order: 2,
++            bounds: Default::default(),
++            content_mask: Default::default(),
++            corner_radii: Default::default(),
++            filters: Default::default(),
++            opacity: 1.0,
++            projection: Some(projection),
++            is_start: true,
++        };
++        scene.filter_boundaries.push(group.clone());
++        scene.filter_boundaries.push(FilterBoundary {
++            order: 4,
++            is_start: false,
++            ..group.clone()
++        });
++        assert!(!projection_scratch_fits(&scene, 200, 180));
++        scene.backdrop_filters.push(BackdropFilter {
++            order: 1,
++            bounds: Default::default(),
++            content_mask: Default::default(),
++            corner_radii: Default::default(),
++            filters: Default::default(),
++            opacity: 1.0,
++        });
++        assert!(projection_scratch_fits(&scene, 200, 180));
++        assert!(!projection_scratch_fits(&scene, 198, 180));
++        assert!(!projection_scratch_fits(&scene, 200, 178));
++        assert!(!projection_scratch_fits(&scene, 201, 181));
++        scene.backdrop_filters[0].order = 3;
++        assert!(!projection_scratch_fits(&scene, 200, 180));
++        scene.backdrop_filters[0].order = 5;
++        assert!(projection_scratch_fits(&scene, 200, 180));
++        assert_eq!(projection_rect(&scene, 200, 180), Some([28, 38, 100, 90]));
++        // Both projections fit on their own, but the combined extent does not.
++        let mut second = group.clone();
++        second.order = 6;
++        second.projection.as_mut().unwrap().source.origin.x = ScaledPixels(31.0);
++        scene.filter_boundaries.push(second.clone());
++        scene.filter_boundaries.push(FilterBoundary {
++            order: 7,
++            is_start: false,
++            ..second
++        });
++        assert_eq!(projection_rect(&scene, 200, 180), None);
++        assert_eq!(projection_rect(&scene, 202, 180), Some([28, 38, 101, 90]));
++        for marker in &mut scene.filter_boundaries[2..] {
++            marker.projection.as_mut().unwrap().source.origin.x = ScaledPixels(0.0);
++        }
++        assert_eq!(projection_rect(&scene, 400, 300), None);
++        scene.filter_boundaries.insert(1, group);
++        assert!(!projection_scratch_fits(&scene, 200, 180));
++    }
++}
++
++impl BlurResources {
 +    fn new(device: &ID3D11Device, half_w: u32, half_h: u32) -> Result<Self> {
          Ok(Self {
 -            scene_color,
@@ -3555,13 +4116,14 @@ index ba71c34..cde034d 100644
 -            groups,
 -            group_rtvs,
 -            group_srvs,
++            rows: half_h,
 +            ping: create_color_target(device, half_w, half_h)?,
 +            pong: create_color_target(device, half_w, half_h)?,
 +            glass_capture: OnceLock::new(),
          })
      }
  }
-@@ -171,6 +216,9 @@ impl BlurResources {
+@@ -171,6 +526,9 @@ impl BlurResources {
  struct DirectXRenderPipelines {
      shadow_pipeline: PipelineState<Shadow>,
      quad_pipeline: PipelineState<Quad>,
@@ -3571,7 +4133,7 @@ index ba71c34..cde034d 100644
      path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
      path_sprite_pipeline: PipelineState<PathSprite>,
      underline_pipeline: PipelineState<Underline>,
-@@ -189,6 +237,7 @@ struct DirectXRenderPipelines {
+@@ -189,10 +547,12 @@ struct DirectXRenderPipelines {
      blur_params_buffer: ID3D11Buffer,
      blur_blend_replace: ID3D11BlendState,
      blur_blend_composite: ID3D11BlendState,
@@ -3579,21 +4141,44 @@ index ba71c34..cde034d 100644
  }
  
  struct DirectXGlobalElements {
-@@ -298,7 +347,11 @@ impl DirectXRenderer {
+     global_params_buffer: Option<ID3D11Buffer>,
++    projected_params: Option<ID3D11Buffer>,
+     sampler: Option<ID3D11SamplerState>,
+ }
+
+@@ -298,7 +658,7 @@ impl DirectXRenderer {
          self.atlas.clone()
      }
 
 -    fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
++    fn write_globals(&self) -> Result<()> {
+         let resources = self.resources.as_ref().expect("resources missing");
+         let device_context = &self
+             .devices
+@@ -314,19 +674,30 @@ impl DirectXRenderer {
+                 grayscale_enhanced_contrast: self.font_info.grayscale_enhanced_contrast,
+                 subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
+                 is_bgr: self.font_info.is_bgr as u32,
+-                _pad: [0; 3],
++                _pad: 0,
++                stage_origin: [-resources.viewport.TopLeftX, -resources.viewport.TopLeftY],
+             }],
+-        )?;
++        )
++    }
++
 +    fn pre_draw(
 +        &self,
 +        target: &Option<ID3D11RenderTargetView>,
 +        clear_color: &[f32; 4],
 +    ) -> Result<()> {
-         let resources = self.resources.as_ref().expect("resources missing");
-         let device_context = &self
-             .devices
-@@ -319,14 +372,10 @@ impl DirectXRenderer {
-         )?;
++        self.write_globals()?;
++        let resources = self.resources.as_ref().expect("resources missing");
++        let device_context = &self
++            .devices
++            .as_ref()
++            .expect("devices missing")
++            .device_context;
          unsafe {
              device_context.ClearRenderTargetView(
 -                resources
@@ -3609,7 +4194,7 @@ index ba71c34..cde034d 100644
              device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
          }
          Ok(())
-@@ -428,57 +477,47 @@ impl DirectXRenderer {
+@@ -428,57 +799,72 @@ impl DirectXRenderer {
              // and so likely do not have the textures anymore that are required for drawing
              return Ok(());
          }
@@ -3673,15 +4258,40 @@ index ba71c34..cde034d 100644
 +        let ctx = devices.device_context.clone();
 +        let device = devices.device.clone();
 +        let resources = self.resources.as_mut().context("resources missing")?;
++        // An aborted earlier frame may have left the staging offset active.
++        resources.viewport.TopLeftX = 0.0;
++        resources.viewport.TopLeftY = 0.0;
 +        let direct = resources.swap_srv.is_some();
++        let stage = if direct {
++            projection_rect(scene, self.width, self.height)
+         } else {
+             None
+         };
+-        // (parent_rtv, parent_srv, isolated)
++        let shared_stage = stage.is_some();
++        let mut stage_written = false;
++        if filtered && (shared_stage || resources.scratch.blur.get().is_some()) {
++            let full = (self.height / 2).max(1);
++            // Accommodate late-arriving covers without growing the initial
++            // glass targets during the first few frames.
++            let rows = if let Some(rect) = stage {
++                compact_rows(scene, self.width / 2, full, rect)
++                    .max(512)
++                    .min(full)
++            } else {
++                full
++            };
++            resources
++                .scratch
++                .plan_blur(now, &device, (self.width / 2).max(1), full, rows)?;
++        }
 +        let swapchain_rtv = resources.render_target_view.clone();
 +        let (mut current_rtv, mut current_srv) = if filtered && !direct {
 +            let (_, rtv, srv) = resources.scratch.fallback.acquire(now, || {
 +                create_color_target(&device, self.width, self.height)
 +            })?;
 +            (rtv.clone(), srv.clone())
-         } else {
--            None
++        } else {
 +            (swapchain_rtv.clone(), resources.swap_srv.clone())
 +        };
 +        if !scene.paths.is_empty() {
@@ -3693,8 +4303,7 @@ index ba71c34..cde034d 100644
 +        let clear = match background_appearance {
 +            WindowBackgroundAppearance::Opaque if !filtered => [1.0; 4],
 +            _ => [0.0; 4],
-         };
--        // (parent_rtv, parent_srv, isolated)
++        };
 +        self.pre_draw(&current_rtv, &clear)?;
 +        self.active_render_target = current_rtv.clone();
 +        let fallback_srv = (!direct && filtered).then(|| current_srv.clone());
@@ -3702,7 +4311,7 @@ index ba71c34..cde034d 100644
          let mut filter_stack: Vec<(
              Option<ID3D11RenderTargetView>,
              Option<ID3D11ShaderResourceView>,
-@@ -497,6 +536,7 @@ impl DirectXRenderer {
+@@ -497,6 +883,7 @@ impl DirectXRenderer {
              match batch {
                  PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                  PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
@@ -3710,7 +4319,7 @@ index ba71c34..cde034d 100644
                  PrimitiveBatch::Paths(range) => {
                      let paths = &scene.paths[range];
                      self.draw_paths_to_intermediate(paths)?;
-@@ -525,6 +565,7 @@ impl DirectXRenderer {
+@@ -525,6 +912,7 @@ impl DirectXRenderer {
                                  max_blur_radius(&filter.filters),
                                  filter.opacity,
                                  true,
@@ -3718,7 +4327,7 @@ index ba71c34..cde034d 100644
                              )?;
                          }
                          Ok::<(), anyhow::Error>(())
-@@ -543,14 +584,24 @@ impl DirectXRenderer {
+@@ -543,14 +931,39 @@ impl DirectXRenderer {
                          // (MAX_FILTER_DEPTH) deeper filters render inline without isolation rather
                          // than corrupting an outer group.
                          let depth = filter_stack.iter().filter(|entry| entry.2).count();
@@ -3728,18 +4337,33 @@ index ba71c34..cde034d 100644
 -                            current_srv = group_srvs[depth].clone();
 +                        if depth < MAX_FILTER_DEPTH {
 +                            let resources = self.resources.as_mut().context("resources missing")?;
-+                            let (_, rtv, srv) = resources.scratch.groups[depth].acquire(now, || {
-+                                create_color_target(&device, self.width, self.height)
-+                            })?;
++                            let (_, rtv, srv) = if let Some([x, y, _, _]) = stage {
++                                resources.viewport.TopLeftX = -(x as f32);
++                                resources.viewport.TopLeftY = -(y as f32);
++                                std::mem::swap(&mut self.globals.global_params_buffer, &mut self.globals.projected_params);
++                                &resources.scratch.blur.get().unwrap().ping
++                            } else {
++                                resources.scratch.groups[depth].acquire(now, || {
++                                    create_color_target(&device, self.width, self.height)
++                                })?
++                            };
 +                            filter_stack.push((current_rtv, current_srv, true));
 +                            current_rtv = rtv.clone();
 +                            current_srv = srv.clone();
                              self.active_render_target = current_rtv.clone();
++                            if shared_stage && !stage_written {
++                                self.write_globals()?;
++                                stage_written = true;
++                            }
                              unsafe {
                                  if let Some(rtv) = current_rtv.as_ref() {
 -                                    ctx.ClearRenderTargetView(rtv, &[0.0; 4]);
 +                                    if let (Some(p),Ok(ctx1))=(boundary.projection,ctx.cast::<ID3D11DeviceContext1>()) {
-+                                        let [x,y,w,h]=p.clear_rect(self.width,self.height);
++                                        let [mut x,mut y,w,h]=p.clear_rect(self.width,self.height);
++                                        if let Some([left, top, _, _]) = stage {
++                                            x -= left;
++                                            y -= top;
++                                        }
 +                                        if w>0&&h>0 {
 +                                            let rect=RECT{left:x as i32,top:y as i32,right:(x+w) as i32,bottom:(y+h) as i32};
 +                                            ctx1.ClearView(rtv,&[0.0;4],Some(slice::from_ref(&rect)));
@@ -3748,19 +4372,27 @@ index ba71c34..cde034d 100644
                                  }
                                  ctx.OMSetRenderTargets(Some(slice::from_ref(&current_rtv)), None);
                              }
-@@ -559,7 +610,19 @@ impl DirectXRenderer {
+@@ -559,7 +972,27 @@ impl DirectXRenderer {
                          }
                          Ok(())
                      } else if let Some((parent_rtv, parent_srv, isolated)) = filter_stack.pop() {
 -                        let result = if isolated {
 +                        let result = if isolated && boundary.projection.is_some() {
 +                            let p = boundary.projection.unwrap();
++                            let mut source_origin = [0.0; 2];
++                            if shared_stage {
++                                let vp = &mut self.resources.as_mut().context("resources missing")?.viewport;
++                                source_origin = [-vp.TopLeftX, -vp.TopLeftY];
++                                vp.TopLeftX = 0.0;
++                                vp.TopLeftY = 0.0;
++                                std::mem::swap(&mut self.globals.global_params_buffer, &mut self.globals.projected_params);
++                            }
 +                            let viewport = self.resources.as_ref().context("resources missing")?.viewport;
 +                            self.dx_blur_pass(
 +                                &self.pipelines.blur_composite_vertex,&self.pipelines.blur_composite_fragment,
 +                                &self.pipelines.blur_blend_composite,&parent_rtv,&current_srv,None,
 +                                BlurParams { bounds: boundary.bounds, content_mask: boundary.content_mask.bounds,
-+                                    opacity: boundary.opacity, projection: p.coefficients(),
++                                    opacity: boundary.opacity, projection: p.coefficients(), direction: source_origin,
 +                                    projection_centers: p.centers(), projection_source: p.source_rect(), projection_fade:p.fade_region,
 +                                    ..Default::default() },
 +                                &viewport,D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,4,false,None,
@@ -3769,7 +4401,7 @@ index ba71c34..cde034d 100644
                              self.dx_blur_and_composite(
                                  &current_srv,
                                  &parent_rtv,
-@@ -569,6 +632,7 @@ impl DirectXRenderer {
+@@ -569,6 +1002,7 @@ impl DirectXRenderer {
                                  max_blur_radius(&boundary.filters),
                                  boundary.opacity,
                                  false,
@@ -3777,7 +4409,7 @@ index ba71c34..cde034d 100644
                              )
                          } else {
                              Ok(())
-@@ -602,10 +666,15 @@ impl DirectXRenderer {
+@@ -602,10 +1036,15 @@ impl DirectXRenderer {
          }
 
          // Present the offscreen scene by blitting it into the swapchain.
@@ -3794,7 +4426,7 @@ index ba71c34..cde034d 100644
          self.present()
      }
 
-@@ -620,8 +689,19 @@ impl DirectXRenderer {
+@@ -620,8 +1059,19 @@ impl DirectXRenderer {
 
          // Clear the render target before resizing
          let devices = self.devices.as_ref().context("devices missing")?;
@@ -3815,7 +4447,7 @@ index ba71c34..cde034d 100644
          resources.render_target.take();
          resources.render_target_view.take();
 
-@@ -729,6 +809,18 @@ impl DirectXRenderer {
+@@ -729,6 +1179,18 @@ impl DirectXRenderer {
          )
      }
  
@@ -3834,7 +4466,7 @@ index ba71c34..cde034d 100644
      fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
          if len == 0 {
              return Ok(());
-@@ -758,15 +850,21 @@ impl DirectXRenderer {
+@@ -758,15 +1220,21 @@ impl DirectXRenderer {
 
          let devices = self.devices.as_ref().context("devices missing")?;
          let resources = self.resources.as_ref().context("resources missing")?;
@@ -3858,7 +4490,7 @@ index ba71c34..cde034d 100644
                  None,
              );
          }
-@@ -801,9 +899,9 @@ impl DirectXRenderer {
+@@ -801,9 +1269,9 @@ impl DirectXRenderer {
          // Resolve MSAA to non-MSAA intermediate texture
          unsafe {
              devices.device_context.ResolveSubresource(
@@ -3870,7 +4502,7 @@ index ba71c34..cde034d 100644
                  0,
                  RENDER_TARGET_FORMAT,
              );
-@@ -851,6 +949,12 @@ impl DirectXRenderer {
+@@ -851,6 +1319,12 @@ impl DirectXRenderer {
 
          let devices = self.devices.as_ref().context("devices missing")?;
          let resources = self.resources.as_ref().context("resources missing")?;
@@ -3883,7 +4515,7 @@ index ba71c34..cde034d 100644
          self.pipelines.path_sprite_pipeline.update_buffer(
              &devices.device,
              &devices.device_context,
-@@ -860,7 +964,7 @@ impl DirectXRenderer {
+@@ -860,7 +1334,7 @@ impl DirectXRenderer {
          // Draw the sprites with the path texture
          self.pipelines.path_sprite_pipeline.draw_with_texture(
              &devices.device_context,
@@ -3892,7 +4524,7 @@ index ba71c34..cde034d 100644
              slice::from_ref(&resources.viewport),
              slice::from_ref(&self.globals.global_params_buffer),
              slice::from_ref(&self.globals.sampler),
-@@ -974,11 +1078,13 @@ impl DirectXRenderer {
+@@ -974,11 +1448,13 @@ impl DirectXRenderer {
          blend: &ID3D11BlendState,
          target_rtv: &Option<ID3D11RenderTargetView>,
          source_srv: &Option<ID3D11ShaderResourceView>,
@@ -3906,7 +4538,7 @@ index ba71c34..cde034d 100644
      ) -> Result<()> {
          let devices = self.devices.as_ref().context("devices missing")?;
          let ctx = &devices.device_context;
-@@ -988,7 +1094,18 @@ impl DirectXRenderer {
+@@ -988,7 +1464,18 @@ impl DirectXRenderer {
          unsafe {
              // Unbind any SRV at slot 0 so the target texture isn't simultaneously bound as input.
              ctx.PSSetShaderResources(0, Some(&null_srv));
@@ -3926,7 +4558,7 @@ index ba71c34..cde034d 100644
                  ctx.ClearRenderTargetView(
                      target_rtv.as_ref().context("blur target view missing")?,
                      &[0.0; 4],
-@@ -1005,10 +1122,17 @@ impl DirectXRenderer {
+@@ -1005,10 +1492,17 @@ impl DirectXRenderer {
              ctx.PSSetConstantBuffers(1, Some(&blur_params));
              ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
              ctx.PSSetShaderResources(0, Some(slice::from_ref(source_srv)));
@@ -3944,7 +4576,7 @@ index ba71c34..cde034d 100644
          }
          Ok(())
      }
-@@ -1028,6 +1152,7 @@ impl DirectXRenderer {
+@@ -1028,6 +1522,7 @@ impl DirectXRenderer {
          opacity: f32,
          // Backdrop clips to the rounded rect; content (`filter`) bleeds past its bounds.
          clip_rounded: bool,
@@ -3952,7 +4584,7 @@ index ba71c34..cde034d 100644
      ) -> Result<()> {
          // Sigma is halved because the blur runs at half resolution.
          let sigma = (blur_radius * 0.5).max(0.0);
-@@ -1047,6 +1172,34 @@ impl DirectXRenderer {
+@@ -1047,49 +1542,121 @@ impl DirectXRenderer {
          };
          let half_w = (self.width / 2).max(1);
          let half_h = (self.height / 2).max(1);
@@ -3960,18 +4592,16 @@ index ba71c34..cde034d 100644
 +        // separable blur. Their composite itself bleeds by 3r and each axis samples a
 +        // further 3r; include extra pixels for ceil(taps) and bilinear downsampling.
 +        // Existing ordinary and optical backdrop behavior is otherwise unchanged.
-+        let scissor = if !clip_rounded || glass[3] > 0.5 {
++        let mut scissor = if !clip_rounded || glass[3] > 0.5 {
 +            let padding = if clip_rounded {
-+                blur_radius * 3.0 + glass[1] + 2.0
++                glass_padding(blur_radius, glass)
 +            } else {
 +                blur_radius * 6.0 + 6.0
 +            };
 +            let x0 = (((bounds.origin.x.0 - padding) * 0.5).floor() as i32).clamp(0, half_w as i32);
-+            let y0 = (((bounds.origin.y.0 - padding) * 0.5).floor() as i32).clamp(0, half_h as i32);
++            let (y0, y1) = filter_rows(bounds, padding, half_h);
 +            let x1 = (((bounds.origin.x.0 + bounds.size.width.0 + padding) * 0.5).ceil() as i32)
 +                .clamp(0, half_w as i32);
-+            let y1 = (((bounds.origin.y.0 + bounds.size.height.0 + padding) * 0.5).ceil() as i32)
-+                .clamp(0, half_h as i32);
 +            if x1 <= x0 || y1 <= y0 {
 +                return Ok(());
 +            }
@@ -3984,10 +4614,44 @@ index ba71c34..cde034d 100644
 +        } else {
 +            None
 +        };
++        let rows = self
++            .resources
++            .as_ref()
++            .context("resources missing")?
++            .scratch
++            .blur
++            .get()
++            .map_or(half_h, |b| b.rows);
++        let mut crop = [0.0; 4];
++        let mut horizontal = [1.0 / half_w as f32, 0.0];
++        let mut vertical = [0.0, 1.0 / rows as f32];
++        if rows < half_h && scissor.is_none() {
++            let [x, y, w, h] =
++                transposed_panel(bounds, blur_radius, half_w).context("missing panel extent")?;
++            let top = (rows as i32 - h) / 2;
++            debug_assert!(top >= 0);
++            scissor = Some(RECT {
++                left: 0,
++                top,
++                right: w,
++                bottom: top + h,
++            });
++            crop = [(x - top) as f32, y as f32, 1.0, 0.0];
++            // Preserve the order of the original horizontal and vertical passes.
++            std::mem::swap(&mut horizontal, &mut vertical);
++        } else if rows < half_h {
++            let rect = scissor.as_mut().context("missing blur scissor")?;
++            let y = ((rect.top + rect.bottom - rows as i32) / 2).clamp(0, (half_h - rows) as i32);
++            rect.top -= y;
++            rect.bottom -= y;
++            crop[1] = y as f32;
++        }
          let half_vp = D3D11_VIEWPORT {
              TopLeftX: 0.0,
              TopLeftY: 0.0,
-@@ -1055,24 +1208,35 @@ impl DirectXRenderer {
+             Width: half_w as f32,
+-            Height: half_h as f32,
++            Height: rows as f32,
              MinDepth: 0.0,
              MaxDepth: 1.0,
          };
@@ -4013,7 +4677,7 @@ index ba71c34..cde034d 100644
 +        let capture = if glass[3] > 0.5 {
 +            let capture = &blur.glass_capture;
 +            if capture.get().is_none() {
-+                let new = create_color_target(device, half_w, half_h)?;
++                let new = create_color_target(device, half_w, rows)?;
 +                let _ = capture.set(new);
 +            }
 +            capture.get()
@@ -4034,8 +4698,10 @@ index ba71c34..cde034d 100644
 +            None,
              BlurParams {
                  downsample: 1.0,
++                projection_source: crop,
                  ..Default::default()
-@@ -1081,13 +1245,15 @@ impl DirectXRenderer {
+             },
+             &half_vp,
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -4051,9 +4717,12 @@ index ba71c34..cde034d 100644
 +            downsample_srv,
 +            None,
              BlurParams {
-                 direction: [1.0 / half_w as f32, 0.0],
+-                direction: [1.0 / half_w as f32, 0.0],
++                direction: horizontal,
                  sigma,
-@@ -1099,13 +1265,15 @@ impl DirectXRenderer {
+                 tap_count,
+                 tap_step,
+@@ -1099,15 +1666,17 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -4069,9 +4738,12 @@ index ba71c34..cde034d 100644
 +            pong_srv,
 +            None,
              BlurParams {
-                 direction: [0.0, 1.0 / half_h as f32],
+-                direction: [0.0, 1.0 / half_h as f32],
++                direction: vertical,
                  sigma,
-@@ -1117,6 +1285,7 @@ impl DirectXRenderer {
+                 tap_count,
+                 tap_step,
+@@ -1117,6 +1686,7 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -4079,7 +4751,7 @@ index ba71c34..cde034d 100644
          )?;
          // Composite the blurred result into the target (preserving its contents).
          self.dx_blur_pass(
-@@ -1124,19 +1293,22 @@ impl DirectXRenderer {
+@@ -1124,19 +1694,23 @@ impl DirectXRenderer {
              &self.pipelines.blur_composite_fragment,
              &self.pipelines.blur_blend_composite,
              target_rtv,
@@ -4092,6 +4764,7 @@ index ba71c34..cde034d 100644
                  corner_radii,
                  opacity,
                  clip_rounded: if clip_rounded { 1.0 } else { 0.0 },
++                projection_source: crop,
 +                glass,
                  ..Default::default()
              },
@@ -4103,7 +4776,7 @@ index ba71c34..cde034d 100644
          )?;
          Ok(())
      }
-@@ -1158,11 +1330,13 @@ impl DirectXRenderer {
+@@ -1158,11 +1732,13 @@ impl DirectXRenderer {
              &self.pipelines.blur_blend_replace,
              target_rtv,
              source_srv,
@@ -4117,7 +4790,7 @@ index ba71c34..cde034d 100644
          )
      }
  
-@@ -1235,55 +1409,31 @@ impl DirectXResources {
+@@ -1235,55 +1811,31 @@ impl DirectXResources {
              )?
          };
 
@@ -4184,7 +4857,7 @@ index ba71c34..cde034d 100644
          Ok(())
      }
  }
-@@ -1304,6 +1454,8 @@ impl DirectXRenderPipelines {
+@@ -1304,6 +1856,8 @@ impl DirectXRenderPipelines {
              64,
              create_blend_state(device)?,
          )?;
@@ -4193,7 +4866,7 @@ index ba71c34..cde034d 100644
          let path_rasterization_pipeline = PipelineState::new(
              device,
              "path_rasterization_pipeline",
-@@ -1376,10 +1528,14 @@ impl DirectXRenderPipelines {
+@@ -1376,10 +1930,14 @@ impl DirectXRenderPipelines {
          // Premultiplied (One / InvSrcAlpha) — the composite outputs a premultiplied blurred sample;
          // straight-alpha blending would darken the faded edges.
          let blur_blend_composite = create_blend_state_for_path_sprite(device)?;
@@ -4208,7 +4881,7 @@ index ba71c34..cde034d 100644
              path_rasterization_pipeline,
              path_sprite_pipeline,
              underline_pipeline,
-@@ -1395,6 +1551,7 @@ impl DirectXRenderPipelines {
+@@ -1395,6 +1953,7 @@ impl DirectXRenderPipelines {
              blur_params_buffer,
              blur_blend_replace,
              blur_blend_composite,
@@ -4216,8 +4889,24 @@ index ba71c34..cde034d 100644
          })
      }
  }
-@@ -1473,7 +1630,7 @@ struct GlobalParams {
-     _pad: [u32; 3],
+@@ -1457,6 +2016,10 @@ impl DirectXGlobalElements {
+
+         Ok(Self {
+             global_params_buffer,
++            projected_params: Some(create_constant_buffer(
++                device,
++                std::mem::size_of::<GlobalParams>(),
++            )?),
+             sampler,
+         })
+     }
+@@ -1470,10 +2033,11 @@ struct GlobalParams {
+     grayscale_enhanced_contrast: f32,
+     subpixel_enhanced_contrast: f32,
+     is_bgr: u32,
+-    _pad: [u32; 3],
++    _pad: u32,
++    stage_origin: [f32; 2],
  }
  
 -/// Mirrors the `BlurParams` cbuffer (register b1) in `shaders.hlsl`. 80 bytes (a multiple of 16,
@@ -4225,7 +4914,7 @@ index ba71c34..cde034d 100644
  /// as constant buffers require). Updated per blur pass via `update_buffer`.
  #[repr(C)]
  #[derive(Clone, Copy)]
-@@ -1495,7 +1652,18 @@ struct BlurParams {
+@@ -1495,7 +2059,18 @@ struct BlurParams {
      /// Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
      /// large radii without truncating the gaussian, matching the wgpu backend.
      tap_step: f32,
@@ -4244,7 +4933,7 @@ index ba71c34..cde034d 100644
  
  impl Default for BlurParams {
      fn default() -> Self {
-@@ -1510,6 +1678,11 @@ impl Default for BlurParams {
+@@ -1510,6 +2085,11 @@ impl Default for BlurParams {
              clip_rounded: 0.0,
              downsample: 0.0,
              tap_step: 0.0,
@@ -4256,7 +4945,7 @@ index ba71c34..cde034d 100644
          }
      }
  }
-@@ -1721,6 +1894,23 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+@@ -1721,6 +2301,23 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
      Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
  }
 
@@ -4280,7 +4969,7 @@ index ba71c34..cde034d 100644
  fn create_swap_chain_for_composition(
      dxgi_factory: &IDXGIFactory6,
      device: &ID3D11Device,
-@@ -1744,7 +1934,9 @@ fn create_swap_chain_for_composition(
+@@ -1744,7 +2341,9 @@ fn create_swap_chain_for_composition(
          AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
          Flags: 0,
      };
@@ -4291,7 +4980,7 @@ index ba71c34..cde034d 100644
  }
 
  fn create_swap_chain(
-@@ -1772,47 +1964,32 @@ fn create_swap_chain(
+@@ -1772,47 +2371,32 @@ fn create_swap_chain(
          AlphaMode: DXGI_ALPHA_MODE_IGNORE,
          Flags: 0,
      };
@@ -4357,7 +5046,7 @@ index ba71c34..cde034d 100644
  fn corner_radii_array(corners: Corners<ScaledPixels>) -> [f32; 4] {
      [
          corners.top_left.0,
-@@ -1950,7 +2127,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
+@@ -1950,7 +2534,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
  }
  
  #[inline]
@@ -4366,7 +5055,7 @@ index ba71c34..cde034d 100644
      let desc = D3D11_RASTERIZER_DESC {
          FillMode: D3D11_FILL_SOLID,
          CullMode: D3D11_CULL_NONE,
-@@ -1959,7 +2136,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1959,7 +2543,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          DepthBiasClamp: 0.0,
          SlopeScaledDepthBias: 0.0,
          DepthClipEnable: true.into(),
@@ -4375,7 +5064,7 @@ index ba71c34..cde034d 100644
          MultisampleEnable: true.into(),
          AntialiasedLineEnable: false.into(),
      };
-@@ -1968,6 +2145,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1968,6 +2552,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          device.CreateRasterizerState(&desc, Some(&mut state))?;
          state.unwrap()
      };
@@ -4387,7 +5076,7 @@ index ba71c34..cde034d 100644
      unsafe { device_context.RSSetState(&rasterizer_state) };
      Ok(())
  }
-@@ -2219,6 +2401,7 @@ pub(crate) mod shader_resources {
+@@ -2219,6 +2808,7 @@ pub(crate) mod shader_resources {
      #[derive(Copy, Clone, Debug, Eq, PartialEq)]
      pub(crate) enum ShaderModule {
          Quad,
@@ -4395,7 +5084,7 @@ index ba71c34..cde034d 100644
          Shadow,
          Underline,
          PathRasterization,
-@@ -2275,6 +2458,7 @@ pub(crate) mod shader_resources {
+@@ -2275,6 +2865,7 @@ pub(crate) mod shader_resources {
                      ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
                      ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
                  },
@@ -4403,7 +5092,7 @@ index ba71c34..cde034d 100644
                  ShaderModule::Shadow => match target {
                      ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
                      ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
-@@ -2398,6 +2582,7 @@ pub(crate) mod shader_resources {
+@@ -2398,6 +2989,7 @@ pub(crate) mod shader_resources {
          pub fn as_str(self) -> &'static str {
              match self {
                  ShaderModule::Quad => "quad",
@@ -4412,10 +5101,16 @@ index ba71c34..cde034d 100644
                  ShaderModule::Underline => "underline",
                  ShaderModule::PathRasterization => "path_rasterization",
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..45c1514 100644
+index 579ac8d..bc1cbe5 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
-@@ -10,6 +10,7 @@ cbuffer GlobalParams: register(b0) {
+@@ -6,10 +6,12 @@ cbuffer GlobalParams: register(b0) {
+     float grayscale_enhanced_contrast;
+     float subpixel_enhanced_contrast;
+     uint is_bgr;
+-    uint3 global_pad;
++    uint global_pad;
++    float2 stage_origin;
  };
  
  Texture2D<float4> t_sprite: register(t0);
@@ -4423,7 +5118,7 @@ index 579ac8d..45c1514 100644
  SamplerState s_sprite: register(s0);
  
  struct SubpixelSpriteFragmentOutput {
-@@ -313,6 +314,12 @@ GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, Lin
+@@ -313,6 +315,12 @@ GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, Lin
      GradientColor output;
      if (tag == 0 || tag == 2 || tag == 3) {
          output.solid = hsla_to_rgba(solid);
@@ -4436,7 +5131,7 @@ index 579ac8d..45c1514 100644
      } else if (tag == 1) {
          output.color0 = hsla_to_rgba(colors[0].color);
          output.color1 = hsla_to_rgba(colors[1].color);
-@@ -418,6 +425,34 @@ float4 gradient_color(Background background,
+@@ -418,6 +426,34 @@ float4 gradient_color(Background background,
              color.a *= saturate(0.5 - distance);
              break;
          }
@@ -4471,7 +5166,31 @@ index 579ac8d..45c1514 100644
          case 3: {
              // checkerboard
              float size = background.gradient_angle_or_pattern_height;
-@@ -1139,10 +1174,70 @@ struct MonochromeSprite {
+@@ -551,6 +587,7 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint quad_id: SV_Insta
+ }
+
+ float4 quad_fragment(QuadFragmentInput input): SV_Target {
++    input.position.xy += stage_origin;
+     Quad quad = quads[input.quad_id];
+     float4 background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
+     input.background_solid, input.background_color0, input.background_color1);
+@@ -904,6 +941,7 @@ ShadowVertexOutput shadow_vertex(uint vertex_id: SV_VertexID, uint shadow_id: SV
+ }
+
+ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
++    input.position.xy += stage_origin;
+     Shadow shadow = shadows[input.shadow_id];
+
+     float2 half_size = shadow.bounds.size / 2.;
+@@ -1097,6 +1135,7 @@ UnderlineVertexOutput underline_vertex(uint vertex_id: SV_VertexID, uint underli
+ }
+
+ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
++    input.position.xy += stage_origin;
+     const float WAVE_FREQUENCY = 2.0;
+     const float WAVE_HEIGHT_RATIO = 0.8;
+
+@@ -1139,10 +1178,70 @@ struct MonochromeSprite {
      TransformationMatrix transformation;
  };
  
@@ -4542,7 +5261,7 @@ index 579ac8d..45c1514 100644
      float4 clip_distance: SV_ClipDistance;
  };
  
-@@ -1150,6 +1245,9 @@ struct MonochromeSpriteFragmentInput {
+@@ -1150,6 +1249,9 @@ struct MonochromeSpriteFragmentInput {
      float4 position: SV_Position;
      float2 tile_position: POSITION;
      nointerpolation float4 color: COLOR;
@@ -4552,7 +5271,7 @@ index 579ac8d..45c1514 100644
      float4 clip_distance: SV_ClipDistance;
  };
  
-@@ -1161,21 +1259,38 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1161,21 +1263,38 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
      float4 device_position =
          to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
      float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
@@ -4595,7 +5314,7 @@ index 579ac8d..45c1514 100644
  }
  
  MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
-@@ -1183,7 +1298,15 @@ MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID,
+@@ -1183,7 +1302,15 @@ MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID,
  }
  
  SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentInput input) {
@@ -4612,7 +5331,7 @@ index 579ac8d..45c1514 100644
      if (is_bgr) {
          sample = sample.bgr;
      }
-@@ -1191,7 +1314,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
+@@ -1191,7 +1318,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
  
      SubpixelSpriteFragmentOutput output;
      output.foreground = float4(input.color.rgb, 1.0f);
@@ -4621,7 +5340,7 @@ index 579ac8d..45c1514 100644
      return output;
  }
  
-@@ -1203,7 +1326,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
+@@ -1203,7 +1330,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
  
  struct PolychromeSprite {
      uint order;
@@ -4630,7 +5349,7 @@ index 579ac8d..45c1514 100644
      uint grayscale;
      float opacity;
      Bounds bounds;
-@@ -1233,7 +1356,22 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1233,7 +1360,22 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
      float4 device_position = to_device_position(unit_vertex, sprite.bounds);
      float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
                                                      sprite.content_mask);
@@ -4654,9 +5373,11 @@ index 579ac8d..45c1514 100644
  
      PolychromeSpriteVertexOutput output;
      output.position = device_position;
-@@ -1245,15 +1383,50 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1244,16 +1386,52 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+ }
  
  float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
++    input.position.xy += stage_origin;
      PolychromeSprite sprite = poly_sprites[input.sprite_id];
 -    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
 -    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
@@ -4708,7 +5429,7 @@ index 579ac8d..45c1514 100644
      return color;
  }
  
-@@ -1281,6 +1454,11 @@ cbuffer BlurParams: register(b1) {
+@@ -1281,6 +1459,11 @@ cbuffer BlurParams: register(b1) {
      // Spacing between taps in pixels (gaussian passes only); >1 lets `blur_tap_count` taps span
      // very large radii without truncating the gaussian.
      float blur_tap_step;
@@ -4720,7 +5441,18 @@ index 579ac8d..45c1514 100644
  };
  
  struct BlurVertexOutput {
-@@ -1352,6 +1530,26 @@ BlurCompositeVertexOutput blur_composite_vertex(uint vertex_id: SV_VertexID) {
+@@ -1309,7 +1492,9 @@ float4 blur_downsample_fragment(BlurVertexOutput input): SV_Target {
+         // implicit floor(W/2) grid stretches and the halo wobbles by ~1px on resize.
+         uint sw, sh;
+         t_sprite.GetDimensions(sw, sh);
+-        float2 src_uv = (floor(input.position.xy) * 2.0 + 1.0) / float2(sw, sh);
++        float2 px = floor(input.position.xy);
++        if (blur_projection_source.z > 0.5) px = px.yx;
++        float2 src_uv = ((px + blur_projection_source.xy) * 2.0 + 1.0) / float2(sw, sh);
+         return t_sprite.SampleLevel(s_sprite, src_uv, 0.0);
+     }
+     // 1:1 copy at matching resolution (used to blit the offscreen scene into the swapchain).
+@@ -1352,12 +1537,36 @@ BlurCompositeVertexOutput blur_composite_vertex(uint vertex_id: SV_VertexID) {
  }
  
  float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
@@ -4735,19 +5467,30 @@ index 579ac8d..45c1514 100644
 +        float2 lo = blur_projection_source.xy;
 +        float2 hi = lo + blur_projection_source.zw;
 +        uint w,h; t_sprite.GetDimensions(w,h);
-+        if (any(src < lo) || any(src >= hi) || any(src < 0.0) || any(src >= float2(w,h))) return 0.0;
++        if (any(src < lo) || any(src >= hi) || any(src < 0.0) || any(src >= global_viewport_size)) return 0.0;
 +        float coverage = 1.0;
 +        if (blur_projection_fade.w > 0.5) {
 +            float t=saturate((input.position.y-blur_projection_fade.x)/max(blur_projection_fade.y,1.0));
 +            float a= t<0.48 ? lerp(1.0-22.0/255.0,1.0-184.0/255.0,t/0.48) : lerp(1.0-184.0/255.0,0.0,(t-0.48)/0.52);
 +            coverage=a;
 +        }
-+        return t_sprite.SampleLevel(s_sprite,src/float2(w,h),0.0) * blur_opacity * coverage;
++        // For projection the otherwise unused direction contains the integer
++        // origin of the cropped staging surface in original device pixels.
++        return t_sprite.SampleLevel(s_sprite,(src-blur_direction)/float2(w,h),0.0) * blur_opacity * coverage;
 +    }
      // Sample the half-res blur by screen position, on the SAME fixed 2:1 grid the snapped downsample
      // wrote (anchored at the origin, independent of viewport parity): 2 * the half-res texture size
      // maps screen pixel p to half-res texel p/2 at every window size, so it doesn't wobble on resize.
-@@ -1368,6 +1566,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+     uint hw, hh;
+     t_sprite.GetDimensions(hw, hh);
+-    float2 uv = input.position.xy / (2.0 * float2(hw, hh));
++    float2 local_px = input.position.xy - 2.0 * blur_projection_source.xy;
++    if (blur_projection_source.z > 0.5) local_px = local_px.yx;
++    float2 uv = local_px / (2.0 * float2(hw, hh));
+     float4 blurred = t_sprite.SampleLevel(s_sprite, uv, 0.0);
+     Corners radii;
+     radii.top_left = blur_corner_radii.x;
+@@ -1368,6 +1577,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
      // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
      float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;
@@ -4799,7 +5542,7 @@ index 579ac8d..45c1514 100644
      // The blurred sample is premultiplied (blurring against the transparent surround scales rgb
      // with the fading alpha), so output premultiplied and use a premultiplied-blend state. A
      // backdrop's scene is opaque (so this replaces); a content-filter group is transparent outside
-@@ -1375,3 +1618,62 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1375,3 +1629,62 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      float a = coverage * blur_opacity;
      return float4(blurred.rgb * a, blurred.a * a);
  }

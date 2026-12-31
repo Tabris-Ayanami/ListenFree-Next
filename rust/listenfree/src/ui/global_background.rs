@@ -610,9 +610,29 @@ impl GlobalBackground {
                 }
                 // Avoid indefinitely retaining a second full-resolution cover while the
                 // deliberately blurred layer is showing. Small sources can be reused for slider edits.
-                let bytes = source.as_bytes(0).map_or(0, |b| b.len());
+                let size = source.size(0);
+                let bytes = u64::from(u32::from(size.width)) * u64::from(u32::from(size.height)) * 4;
                 this.source = (request.blur == 0 || bytes <= 16 * 1024 * 1024)
                     .then(|| (request.key.clone(), request.revision, source));
+                // Keep pixels hot during slider edits and resizes. Once idle
+                // retain only the same encoded source, never re-read the file.
+                // The next request cancels this task and rebuilds on a worker.
+                #[cfg(windows)]
+                if request.blur > 0 && bytes >= 1024 * 1024 && this.source.is_some()
+                    && matches!(request.key, BackgroundSource::Artwork(ManagedImageKey::TrackFile(_)))
+                {
+                    this.task = Some(cx.spawn(async move |owner, cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        let _ = owner.update(cx, |this, _| {
+                            if this.serial.load(Ordering::Acquire) == serial
+                                && let Some((_, _, source)) = this.source.as_mut()
+                                && let Some(image) = Arc::get_mut(source)
+                            {
+                                image.discard_recoverable_pixels();
+                            }
+                        });
+                    }));
+                }
                 let rgb = layer.rgb;
                 let palette = layer.palette;
                 Self::retire(this.previous.take());

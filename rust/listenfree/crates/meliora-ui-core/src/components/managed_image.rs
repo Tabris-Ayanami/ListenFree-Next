@@ -107,6 +107,27 @@ fn decode_to_render_image_scaled(data: &[u8], bound: u32) -> anyhow::Result<Arc<
     decode_rgba_to_render_image(dynamic_to_rgba_scaled(image, bound))
 }
 
+/// Local artwork is immutable for the lifetime of its revision. Keep the
+/// encoded album bytes as a device-loss fallback, never a live file or DB
+/// handle. The first upload still uses the already decoded worker result.
+#[cfg(windows)]
+fn decode_recoverable_art(data: Vec<u8>, bound: u32) -> anyhow::Result<Arc<RenderImage>> {
+    let decoded = meliora_core::media::decode_image_limited(&data)?;
+    let max_side = decoded.width().max(decoded.height());
+    let mut pixels = dynamic_to_rgba_scaled(decoded, bound);
+    rgb_to_bgr(&mut pixels);
+    // Avoid a large encoded backup or an expensive full-size decode on reset.
+    if max_side > 2048 || pixels.len() < 1024 * 1024 || data.capacity() > pixels.len() / 4 {
+        return Ok(Arc::new(RenderImage::new(smallvec![Frame::new(pixels)])));
+    }
+    Ok(Arc::new(RenderImage::new_recoverable(Frame::new(pixels), move || {
+        let decoded = meliora_core::media::decode_image_limited(&data)?;
+        let mut pixels = dynamic_to_rgba_scaled(decoded, bound);
+        rgb_to_bgr(&mut pixels);
+        Ok(pixels)
+    })))
+}
+
 /// 在阻塞线程池上运行 `task`，持 [`DECODE_PERMITS`] 名额。permit 必须移入
 /// spawn_blocking 闭包内持有：async JoinHandle 被取消（等待侧 drop）时
 /// spawn_blocking 本体不可取消，名额跟着闭包走，「在途解码 ≤ DECODE_PERMITS」
@@ -177,6 +198,7 @@ fn dynamic_to_rgba_scaled(image: image::DynamicImage, bound: u32) -> image::Rgba
 fn expand_rgb8_to_rgba8_in_place(buf: &mut Vec<u8>, w: u32, h: u32) {
     let pixels = (w as usize) * (h as usize);
     debug_assert_eq!(buf.len(), pixels * 3);
+    buf.reserve_exact(pixels);
     buf.resize(pixels * 4, 255);
     // 反向填充只在 i ≥ 3 时才无覆盖：当 `i + k == j` 时写 `4i+k` 会命中读 `3i+j`，
     // 而这在 `i + 2 ≤ 2` 时可能发生。先把前三个像素存起来，之后用副本写回。每个像素的
@@ -339,11 +361,14 @@ fn try_lock_render_cache() -> Option<MutexGuard<'static, RenderCache>> {
     RENDER_CACHE.get().map(|cache| cache.lock_recovered())
 }
 
-/// 已解码封面的 RGBA 占用估算字节数。
+/// Charge the decoded BGRA size even after transfer to the atlas.
+/// Reading pixels here would recreate and pin an otherwise released frame.
 pub fn image_bytes(image: &RenderImage) -> u64 {
     (0..image.frame_count())
-        .filter_map(|frame| image.as_bytes(frame))
-        .map(|pixels| pixels.len() as u64)
+        .map(|frame| {
+            let size = image.size(frame);
+            u64::from(u32::from(size.width)) * u64::from(u32::from(size.height)) * 4
+        })
         .sum()
 }
 
@@ -982,22 +1007,18 @@ impl ManagedImageKey {
                         // start_playback() 会为了取 `last_image` 给每首歌建一整套编解码
                         // 注册表加一个解码器实例，每次切歌白折腾一遍堆。
 
-                        let decoded = if let Ok(Some(data)) = stream.read_image() {
-                            Some(meliora_core::media::decode_image_limited(&data)?)
+                        let data = if let Ok(Some(data)) = stream.read_image() {
+                            data.into_vec()
                         } else if let Some(cover_path) = find_art_file_for_path(&path) {
-                            let data = std::fs::read(&*cover_path)?;
-                            Some(meliora_core::media::decode_image_limited(&data)?)
+                            std::fs::read(&*cover_path)?
                         } else {
-                            None
-                        };
-                        let Some(dyn_image) = decoded else {
                             return Ok(None);
                         };
-                        // 缩略图（从不放大）在转换之前跑在 DynamicImage 上，
-                        // 于是缩略与 RGBA 扩展都永远见不到全尺寸缓冲。
-                        Ok(Some(decode_rgba_to_render_image(dynamic_to_rgba_scaled(
-                            dyn_image, thumb_size,
-                        ))?))
+                        #[cfg(windows)]
+                        if thumb_size == 0 {
+                            return decode_recoverable_art(data, thumb_size).map(Some);
+                        }
+                        decode_to_render_image_scaled(&data, thumb_size).map(Some)
                     },
                 )
                 .await?
@@ -1071,6 +1092,13 @@ impl ManagedImageKey {
                     return Ok(None);
                 }
 
+                #[cfg(windows)]
+                if matches!(self, ManagedImageKey::Album(_)) && thumb_size >= 768 {
+                    return run_blocking_with_permit(DECODE_PERMITS.clone(), move || {
+                        decode_recoverable_art(image_encoded, thumb_size).map(Some)
+                    })
+                    .await?;
+                }
                 Ok(decode_bounded_with_permit(image_encoded, thumb_size).await?)
             }
         }
@@ -1999,6 +2027,39 @@ mod tests {
         Arc::new(RenderImage::new(smallvec![Frame::new(RgbaImage::new(
             2, 2
         ))]))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restored_album_retains_bgra_alpha_dimensions_and_cache_charge() {
+        let original = RgbaImage::from_fn(1024, 1024, |x, y| {
+            image::Rgba([x as u8, (y / 3) as u8, (x / 8) as u8, (y % 251) as u8])
+        });
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        original.write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+        let data = encoded.into_inner().into_boxed_slice().into_vec();
+        assert!(data.len() < 960 * 960);
+        let reference = decode_to_render_image_scaled(&data, 960).unwrap();
+        let mut art = decode_recoverable_art(data, 960).unwrap();
+        let id = art.id;
+        for _ in 0..3 {
+            assert_eq!(art.id, id);
+            assert_eq!(art.size(0), reference.size(0));
+            assert_eq!(image_bytes(&art), 960 * 960 * 4);
+            assert_eq!(art.as_bytes(0), reference.as_bytes(0));
+            Arc::get_mut(&mut art).unwrap().discard_recoverable_pixels();
+        }
+    }
+
+    #[test]
+    fn cache_accounting_never_materializes_a_discarded_image() {
+        let mut image = RenderImage::new_recoverable(Frame::new(RgbaImage::new(960, 720)), || {
+            panic!("cache accounting must only read dimensions")
+        });
+        image.discard_recoverable_pixels();
+        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image_bytes(&image), 960 * 720 * 4);
+        assert_eq!(image.as_bytes(1), None);
     }
 
     fn key(album: i64, thumb: u32) -> RenderCacheKey {
