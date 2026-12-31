@@ -18,8 +18,7 @@
 //! - Standard library only (Rust 2024); zero GPUI or external crate dependencies,
 //!   so this module compiles standalone via
 //!   `rustc --edition=2024 --test -D warnings`.
-//! - Does NOT duplicate `src/ui/immersive/listenfree_layout.rs::compute_lyric_scroll_target`;
-//!   anchor helpers only return the original viewport ratio (`0.30 / 0.50 / 0.70`).
+//! - Anchor ratios and spring coefficients are used by the shared lyric sheet.
 //! - Does NOT estimate glyph widths; word-flow alignment consumes real shaped
 //!   token/line advances provided by the caller in device-independent logical px.
 //! - `lyrics.inactiveBlurEnabled` only computes original QML conditions and
@@ -242,7 +241,7 @@ impl LyricLineAnchor {
     }
 
     /// Original viewport anchor ratio (`Upper -> 0.30`, `Center -> 0.50`, `Lower -> 0.70`),
-    /// designed to feed directly into `listenfree_layout::compute_lyric_scroll_target`.
+    /// used by the lyric sheet to position the measured group.
     pub const fn ratio(self) -> f32 {
         match self {
             Self::Upper => ANCHOR_RATIO_UPPER,
@@ -521,8 +520,7 @@ pub struct LyricScrollInput {
 
 /// Scroll-positioning intent emitted by [`plan_lyric_scroll`].
 ///
-/// Intentionally omits scroll-offset math: pass `anchor_ratio` into
-/// `src/ui/immersive/listenfree_layout.rs::compute_lyric_scroll_target`.
+/// The lyric sheet resolves the anchor against the current measured heights.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LyricScrollPlan {
     Skip(LyricScrollSkipReason),

@@ -1,33 +1,17 @@
 //! NowPlayingPage.qml:478–501 uses LyricsPanel.qml:346–348, 386–403.
-//! Fade the whole row as its spring carries it across either viewport edge.
-//! Do this in paint: ListState is still laying out its variable-height rows
-//! when the virtual-list callback runs, and the last frame may be stale.
-
-use crate::ui::lyrics::row_stagger::row_spacing;
+//! Fade the complete group using its spring's current screen position.
 use gpui::{
     AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, ListState, ParentElement, Pixels, Styled, Window, div,
+    IntoElement, LayoutId, ParentElement, Pixels, Styled, Window, div,
 };
 
-pub(super) fn wrap_row(
-    index: usize,
-    count: usize,
-    offset: Pixels,
-    row: AnyElement,
-    list: &ListState,
-    font_size: f32,
-) -> AnyElement {
-    // Keep the same two layout nodes as row_stagger::wrap_lyric_row. The
-    // 18 px gap belongs to the list, not to the row's center calculation.
-    div()
-        .w_full()
-        .pb(row_spacing(index, count))
-        .child(FadingRow {
-            content: div().relative().top(offset).w_full().child(row),
-            list: list.clone(),
-            font_size,
-        })
-        .into_any_element()
+pub(super) fn wrap_row(row: AnyElement, viewport: Bounds<Pixels>, font_size: f32) -> AnyElement {
+    FadingRow {
+        content: div().w_full().child(row),
+        viewport,
+        font_size,
+    }
+    .into_any_element()
 }
 
 fn edge_opacity(row: Bounds<Pixels>, viewport: Bounds<Pixels>, font_size: f32) -> f32 {
@@ -39,7 +23,7 @@ fn edge_opacity(row: Bounds<Pixels>, viewport: Bounds<Pixels>, font_size: f32) -
 
 struct FadingRow {
     content: Div,
-    list: ListState,
+    viewport: Bounds<Pixels>,
     font_size: f32,
 }
 
@@ -94,10 +78,7 @@ impl Element for FadingRow {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // The list has committed its current viewport. The translated Div
-        // already includes the per-row spring offset. Its ordinary opacity
-        // multiplies word sweeps, secondary text and blur without a mask.
-        let alpha = edge_opacity(bounds, self.list.viewport_bounds(), self.font_size);
+        let alpha = edge_opacity(bounds, self.viewport, self.font_size);
         self.content.style().opacity = Some(alpha);
         self.content
             .paint(id, inspector, bounds, layout, prepaint, window, cx);

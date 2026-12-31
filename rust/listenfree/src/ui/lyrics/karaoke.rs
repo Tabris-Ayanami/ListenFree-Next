@@ -3,7 +3,7 @@
 //! ListenFree-desktop@09e69cfe LyricsPanel.qml:25–64, 218–241,
 //! 500–565 and shaders/lyric-word.frag. The decoder stays authoritative;
 //! extrapolation is only a bounded, monotonic presentation effect.
-use super::lrc::LrcWord;
+use super::{lrc::LrcWord, primary::{Sweep, Zoom}};
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
     LayoutId, ParentElement, Pixels, Rgba, ShapedLine, SharedString, Style, Styled, TextAlign,
@@ -363,7 +363,7 @@ fn sampled_curve(value: f32, rise: bool) -> f32 {
     let i = (x.floor() as usize).min(31);
     values[i] + (values[i + 1] - values[i]) * (x - i as f32)
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct WordAccent {
     group: AccentGroup,
     offset: usize,
@@ -474,6 +474,7 @@ struct KaraokeWord {
     lift_em: f32,
     karaoke: bool,
     accent: WordAccent,
+    zoom: Option<Zoom>,
 }
 
 struct WordLayout {
@@ -682,6 +683,10 @@ impl Element for KaraokeWord {
                         let center =
                             point(origin.x + center_x, origin.y + layout.line_height / 2.0);
                         let shift = point(layout.font_size * dx, layout.font_size * dy);
+                        let (scale, shift) = match &self.zoom {
+                            Some(zoom) => zoom.compose(center, scale, shift),
+                            None => (scale, shift),
+                        };
                         let position = point(
                             origin.x + glyph.position.x,
                             origin.y + baseline + glyph.position.y,
@@ -759,32 +764,22 @@ impl Element for KaraokeWord {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn word_elements(
+pub(super) fn word_elements(
     words: &[LrcWord],
-    position: f64,
-    foreground: Rgba,
-    focus: f32,
-    animation: bool,
-    karaoke: bool,
+    quiet: Rgba,
+    sweep: Option<Sweep>,
+    zoom: Option<Zoom>,
 ) -> impl Iterator<Item = AnyElement> + '_ {
-    word_elements_with_halo(words, position, foreground, None, focus, animation, karaoke)
-}
-
-pub(crate) fn word_elements_with_halo(
-    words: &[LrcWord],
-    position: f64,
-    foreground: Rgba,
-    halo_color: Option<Rgba>,
-    focus: f32,
-    animation: bool,
-    karaoke: bool,
-) -> impl Iterator<Item = AnyElement> + '_ {
-    let last = words.iter().rposition(|w| !w.text.trim().is_empty());
+    let last = sweep.as_ref().and_then(|_| words.iter().rposition(|w| !w.text.trim().is_empty()));
     let mut end = 0;
     let mut group = AccentGroup::default();
     let mut offset = 0;
     words.iter().enumerate().map(move |(index, word)| {
+        let Some(Sweep { position, foreground, animation, .. }) = sweep else {
+            // Identical token widths and line breaks, no grouping, progress
+            // lookup, grapheme scan or active effects on a resting line.
+            return word_element(word, quiet, None, WordAccent::default(), None);
+        };
         if index >= end {
             (end, group) = group_at(words, index, last);
             offset = 0;
@@ -799,24 +794,21 @@ pub(crate) fn word_elements_with_halo(
             enabled: animation,
         };
         offset += accent.count;
-        word_element(
-            word, position, foreground, halo_color, focus, animation, karaoke, accent,
-        )
+        word_element(word, foreground, sweep.as_ref(), accent, zoom.clone())
     })
 }
-#[allow(clippy::too_many_arguments)]
+
 fn word_element(
     word: &LrcWord,
-    position: f64,
     foreground: Rgba,
-    halo_color: Option<Rgba>,
-    focus: f32,
-    animation: bool,
-    karaoke: bool,
+    sweep: Option<&Sweep>,
     accent: WordAccent,
+    zoom: Option<Zoom>,
 ) -> AnyElement {
-    let phase = progress(word, position);
-    let focus = focus.clamp(0.0, 1.0);
+    let phase = sweep.map_or(0., |s| progress(word, s.position));
+    let focus = sweep.map_or(0., |s| s.focus.clamp(0., 1.));
+    let halo_color = sweep.and_then(|s| s.halo_color);
+    let karaoke = sweep.is_some_and(|s| s.karaoke);
     // Do not send multiline/empty malformed tokens to single-line shaper.
     // Keep the same source text and a real native non-timed fallback.
     if word.text.is_empty() || word.text.contains(['\r', '\n']) {
@@ -845,7 +837,8 @@ fn word_element(
         halo_color,
         phase,
         focus,
-        lift_em: vertical_lift(word, position, focus, animation),
+        lift_em: sweep.map_or(0., |s| vertical_lift(word, s.position, focus, s.animation)),
+        zoom,
         karaoke,
         accent,
     }

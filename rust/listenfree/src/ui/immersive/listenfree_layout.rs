@@ -416,49 +416,6 @@ pub(super) fn should_notify_classic_lyrics(
     has_real_words && word_progress_changed
 }
 
-/// Quantize line emphasis into 4 discrete steps (`0.0, 1/3, 2/3, 1.0`) to keep
-/// glyph atlas tiles bounded (see `src/ui/lyrics.rs` 2026-09-27 atlas note).
-pub(super) fn snapped_emphasis_step(emphasis: f32) -> f32 {
-    if !emphasis.is_finite() {
-        return 0.0;
-    }
-    (emphasis.clamp(0.0, 1.0) * 3.0).round() / 3.0
-}
-
-/// Four fixed sizes per user-selected size, including the 97% source target.
-/// Do not round that target away at the smallest supported font size.
-pub(super) fn discrete_classic_lyric_font_size(base: f32, active: f32, emphasis: f32) -> f32 {
-    let step = snapped_emphasis_step(emphasis);
-    base + (active - base) * step
-}
-
-/// Compute clamped target scroll-top offset to place an active lyric line at
-/// `anchor_ratio` within the viewport (0.5 = vertical center). Returns `None`
-/// if layout is unavailable or delta is sub-pixel (`<= 0.1px`).
-pub(crate) fn compute_lyric_scroll_target(
-    item_top: f32,
-    item_height: f32,
-    viewport_top: f32,
-    viewport_height: f32,
-    current_scroll_top: f32,
-    max_scroll_top: f32,
-    anchor_ratio: f32,
-) -> Option<f32> {
-    if !viewport_height.is_finite() || viewport_height <= 0.0 {
-        return None;
-    }
-    let max_scroll = max_scroll_top.max(0.0);
-    let anchor = anchor_ratio.clamp(0.0, 1.0);
-    let item_content_y = current_scroll_top + (item_top - viewport_top);
-    let target =
-        (item_content_y + item_height / 2.0 - viewport_height * anchor).clamp(0.0, max_scroll);
-    if (target - current_scroll_top).abs() <= 0.1 {
-        None
-    } else {
-        Some(target)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,44 +666,6 @@ mod tests {
         assert_eq!(word_progress_value(1_000, 400, 1_200), 0.5);
         assert_eq!(word_progress_value(1_000, 400, 1_400), 1.0);
         assert_eq!(word_progress_value(1_000, 400, 1_900), 1.0);
-    }
-
-    #[test]
-    fn emphasis_snapping_bounds_distinct_font_sizes_and_scroll_target_clamps() {
-        let mut sizes = std::collections::BTreeSet::new();
-        for i in 0..=1000 {
-            let e = i as f32 / 1000.0;
-            sizes.insert(discrete_classic_lyric_font_size(22.0, 28.0, e) as i32);
-        }
-        assert!(
-            sizes.len() <= 4,
-            "expected bounded glyph sizes, got {sizes:?}"
-        );
-        assert_eq!(snapped_emphasis_step(f32::NAN), 0.0);
-
-        assert_eq!(
-            compute_lyric_scroll_target(300.0, 40.0, 100.0, 0.0, 0.0, 500.0, 0.5),
-            None
-        );
-        // Item center is at content y = 200 + (300 - 100) + 20 = 420; centered in 400px viewport -> 220.
-        assert_eq!(
-            compute_lyric_scroll_target(300.0, 40.0, 100.0, 400.0, 200.0, 500.0, 0.5),
-            Some(220.0)
-        );
-        // Original three anchors (0.30, 0.50, 0.70) on the same real item.
-        assert_eq!(compute_lyric_scroll_target(300., 40., 100., 400., 200., 500., 0.30), Some(300.));
-        assert_eq!(compute_lyric_scroll_target(300., 40., 100., 400., 200., 500., 0.70), Some(140.));
-        assert!((discrete_classic_lyric_font_size(16. * 0.97, 16., 0.) - 15.52).abs() < 1e-5);
-        // Sub-pixel delta suppressed.
-        assert_eq!(
-            compute_lyric_scroll_target(280.0, 40.0, 100.0, 400.0, 200.0, 500.0, 0.5),
-            None
-        );
-        // Clamped to max_scroll_top.
-        assert_eq!(
-            compute_lyric_scroll_target(900.0, 40.0, 100.0, 400.0, 200.0, 350.0, 0.5),
-            Some(350.0)
-        );
     }
 
     #[test]

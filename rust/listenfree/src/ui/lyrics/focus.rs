@@ -10,7 +10,7 @@ const LEAVE: Duration = Duration::from_millis(450);
 const OPACITY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Sample {
+pub(crate) struct Sample {
     pub amount: f32,
     // Normalized interpolation between inactive and active row opacity.
     opacity_mix: f32,
@@ -68,7 +68,7 @@ impl Transition {
 }
 
 #[derive(Default)]
-pub(super) struct LyricFocus {
+pub(crate) struct LyricFocus {
     current: Option<usize>,
     // Usually just the entering and leaving rows. Rapid line changes can
     // overlap a few releases without allocating arrays for the entire song.

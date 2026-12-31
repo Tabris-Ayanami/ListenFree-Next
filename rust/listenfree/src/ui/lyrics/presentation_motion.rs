@@ -1,17 +1,13 @@
 //! Production adapters for the legacy LyricsPanel motion descriptors.
 //! Blur is isolated content blur (not backdrop blur): the background and active
-//! text must remain sharp. GPUI only builds the visible/overscan list elements.
+//! text must remain sharp. Only visible groups and previously unmeasured neighbors are laid out.
 use std::time::{Duration, Instant};
-
-use crate::ui::components::scrollbar::ScrollableHandle;
-use gpui::{ListState, Pixels, px};
-use super::row_stagger::{StaggeredRows, measured_schedule};
 
 use super::{
     lrc::LrcLine,
     original_presentation::{
-        LINE_SPRING_GAP_MAX_MS, LINE_SPRING_GAP_MIN_MS, LyricInactiveBlurInput, LyricSpringParams,
-        LyricSpringState, evaluate_inactive_blur,
+        LyricInactiveBlurInput, LyricLineSpringInput, LyricSpringParams, compute_line_spring_params,
+        evaluate_inactive_blur,
     },
 };
 
@@ -164,118 +160,6 @@ impl LyricBlurMotion {
     }
 }
 
-/// Virtualized ListState does not support Qt's content edge margins when
-/// total vertical padding equals the viewport height. Two inert virtual rows
-/// model exactly the original half-screen margins without affecting lyric IDs.
-pub(crate) fn virtual_lyric_count(count: usize) -> usize {
-    if count == 0 {
-        0
-    } else {
-        count.saturating_add(2)
-    }
-}
-pub(crate) fn virtual_lyric_index(index: usize) -> usize {
-    index.saturating_add(1)
-}
-pub(crate) fn lyric_index_from_virtual(index: usize, count: usize) -> Option<usize> {
-    index.checked_sub(1).filter(|&i| i < count)
-}
-pub(crate) fn lyric_edge_margin(viewport_height: Pixels) -> Pixels {
-    px((viewport_height.as_f32() * 0.5).max(0.0))
-}
-
-/// Common virtual-list spring plus independent row springs. The common
-/// surface maintains virtualization; each measured row receives a relative
-/// correction, equivalent to its own original delayed position spring.
-pub(crate) struct LyricSpringFollow {
-    spring: LyricSpringState,
-    rows: StaggeredRows,
-    last: Option<Instant>,
-}
-impl Default for LyricSpringFollow {
-    fn default() -> Self {
-        Self {
-            spring: LyricSpringState::new(LyricSpringParams::LINE_SEEK, true),
-            rows: StaggeredRows::default(),
-            last: None,
-        }
-    }
-}
-impl LyricSpringFollow {
-    pub(crate) fn cancel(&mut self) { *self = Self::default(); }
-    pub(crate) fn is_active(&self) -> bool { self.spring.running() || self.rows.active() }
-    pub(crate) fn row_offset(&self, index: usize) -> Pixels {
-        self.rows.offset(index)
-    }
-    pub(crate) fn follow_to(
-        &mut self, handle: &ScrollableHandle, target: Pixels, snap: bool,
-        params: LyricSpringParams, stagger: Option<(&ListState, usize, Option<usize>)>,
-    ) -> bool {
-        self.follow_to_with_style(handle, target, snap, params, stagger, meliora_settings::interface::UiMotionStyle::Elegant)
-    }
-    pub(crate) fn follow_to_with_style(
-        &mut self, handle: &ScrollableHandle, target: Pixels, snap: bool,
-        params: LyricSpringParams, stagger: Option<(&ListState, usize, Option<usize>)>,
-        style: meliora_settings::interface::UiMotionStyle,
-    ) -> bool {
-        let now = Instant::now();
-        if self.is_active() {
-            let _ = self.advance_at(handle, false, now);
-        } else {
-            self.spring = LyricSpringState::new(params, true);
-            self.spring.retarget((-handle.offset().y).as_f32() as f64, params);
-        }
-        let from = (-handle.offset().y).as_f32() as f64;
-        let target = target.max(px(0.0)).min(handle.max_offset().y.max(px(0.0))).as_f32() as f64;
-        if snap {
-            self.rows.clear();
-        } else {
-            let schedule = stagger.map_or_else(Vec::new, |(list, count, focus)|
-                measured_schedule(list, count, focus, from, target, style.is_bright()));
-            self.rows.retarget(self.spring, from, target, params, &schedule, stagger.is_some(), now);
-        }
-        self.spring.set_enabled(!snap);
-        self.spring.retarget(target, params);
-        self.last = Some(now);
-        if snap || !self.spring.running() {
-            return Self::set_position(handle, self.spring.target()) || self.rows.active();
-        }
-        true
-    }
-    pub(crate) fn advance_or_snap(&mut self, handle: &ScrollableHandle, snap: bool) -> bool {
-        self.advance_at(handle, snap, Instant::now())
-    }
-    fn advance_at(&mut self, handle: &ScrollableHandle, snap: bool, now: Instant) -> bool {
-        if !self.is_active() { return false; }
-        if snap {
-            let changed = self.rows.active();
-            self.rows.clear();
-            self.spring.set_enabled(false);
-            self.last = Some(now);
-            return Self::set_position(handle, self.spring.target()) || changed;
-        }
-        let dt = self.last.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
-        if self.spring.running() { self.spring.advance(dt); }
-        self.last = Some(now);
-        let changed = Self::set_position(handle, self.spring.value());
-        let row_changed = self.rows.advance((-handle.offset().y).as_f32() as f64, now);
-        let cleared = self.rows.clear_if_settled(self.spring.running());
-        changed || row_changed || cleared || self.is_active()
-    }
-    fn set_position(handle: &ScrollableHandle, value: f64) -> bool {
-        let offset = handle.offset();
-        // Integer logical-pixel snapping retains stable glyph atlas keys;
-        // every individual oscillator remains continuous.
-        let top = px(value.round() as f32).max(px(0.0)).min(handle.max_offset().y.max(px(0.0)));
-        if offset.y == -top { return false; }
-        handle.set_offset(gpui::Point { x: offset.x, y: -top });
-        true
-    }
-}
-
-/// AMLL-calibrated fluid lyric scroll spring parameters (slightly underdamped
-/// `ζ ≈ 0.83` in Elegant / `0.86` in Bright, replacing the overdamped `ζ ≈ 1.16`
-/// QML playback coefficients so line transitions feel weightless and organic).
 pub(crate) fn scroll_params_for_style(
     lines: Option<&[LrcLine]>,
     current: Option<usize>,
@@ -283,118 +167,29 @@ pub(crate) fn scroll_params_for_style(
     seeking: bool,
     style: meliora_settings::interface::UiMotionStyle,
 ) -> LyricSpringParams {
-    let bright = style.is_bright();
-    let mass = if bright { 0.92 } else { 1.0 };
-    let seek_params = if bright {
-        LyricSpringParams { stiffness: 115.0, damping: 17.8, mass }
-    } else {
-        LyricSpringParams { stiffness: 88.0, damping: 15.6, mass }
-    };
-    let tail_params = if bright {
-        LyricSpringParams { stiffness: 155.0, damping: 20.8, mass }
-    } else {
-        LyricSpringParams { stiffness: 116.0, damping: 18.2, mass }
-    };
-
     let lines = lines.unwrap_or_default();
     let row = current.and_then(|i| lines.get(i));
-    let previous = current
-        .and_then(|i| i.checked_sub(1))
-        .and_then(|i| lines.get(i));
-
-    let is_last_line = current.is_some_and(|i| i + 1 == lines.len());
-    let last_word_end_ms = row
-        .and_then(|r| r.words.last())
-        .map(|w| w.time_ms.saturating_add(w.duration_ms) as f64);
-    if is_last_line && last_word_end_ms.is_some_and(|end| (position_ms as f64) >= end) {
-        return tail_params;
-    }
-    if seeking {
-        return seek_params;
-    }
-    let (Some(curr), Some(prev)) = (row, previous) else {
-        return seek_params;
-    };
-    let gap = curr.time_ms as f64 - prev.time_ms as f64;
-    if !gap.is_finite() || gap <= 0.0 {
-        return seek_params;
-    }
-    let clamped = gap.clamp(LINE_SPRING_GAP_MIN_MS, LINE_SPRING_GAP_MAX_MS);
-    let normalized =
-        (clamped - LINE_SPRING_GAP_MIN_MS) / (LINE_SPRING_GAP_MAX_MS - LINE_SPRING_GAP_MIN_MS);
-    let (base_k, span_k, zeta) = if bright {
-        (150.0, 48.0, 0.86)
-    } else {
-        (108.0, 36.0, 0.83)
-    };
-    let stiffness = base_k + span_k * (1.0 - normalized).powf(0.25);
-    let damping = 2.0 * zeta * (stiffness * mass).sqrt();
-    LyricSpringParams {
-        stiffness,
-        damping,
-        mass,
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn scroll_params(
-    lines: Option<&[LrcLine]>,
-    current: Option<usize>,
-    position_ms: u64,
-    seeking: bool,
-) -> LyricSpringParams {
-    scroll_params_for_style(
-        lines,
-        current,
-        position_ms,
+    let previous = current.and_then(|i| i.checked_sub(1)).and_then(|i| lines.get(i));
+    let mut params = compute_line_spring_params(LyricLineSpringInput {
         seeking,
-        meliora_settings::interface::UiMotionStyle::Elegant,
-    )
+        current_line_time_ms: row.map(|line| line.time_ms as f64),
+        previous_line_time_ms: previous.map(|line| line.time_ms as f64),
+        is_last_line: current.is_some_and(|i| i + 1 == lines.len()),
+        last_word_end_ms: row.and_then(|line| line.words.last())
+            .map(|word| word.time_ms.saturating_add(word.duration_ms) as f64),
+        render_position_ms: position_ms as f64,
+    });
+    // Same QML response, played faster in the Bright motion style.
+    if style.is_bright() {
+        params.stiffness *= 1.2 * 1.2;
+        params.damping *= 1.2;
+    }
+    params
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn virtual_edges_never_change_lyric_identity_or_time() {
-        assert_eq!(virtual_lyric_count(0), 0);
-        assert_eq!(virtual_lyric_count(1), 3);
-        assert_eq!(virtual_lyric_count(10), 12);
-        assert_eq!(lyric_index_from_virtual(0, 10), None);
-        assert_eq!(lyric_index_from_virtual(11, 10), None);
-        for i in 0..10 {
-            assert_eq!(
-                lyric_index_from_virtual(virtual_lyric_index(i), 10),
-                Some(i)
-            );
-        }
-        assert_eq!(lyric_edge_margin(px(1000.0)), px(500.0));
-        assert_eq!(lyric_edge_margin(px(551.0)), px(275.5));
-        assert_eq!(lyric_edge_margin(px(0.0)), px(0.0));
-    }
-    #[test]
-    fn half_viewport_edges_allow_first_and_last_centers() {
-        use crate::ui::immersive::listenfree_layout::compute_lyric_scroll_target;
-        for height in [480.0, 720.0, 1600.0] {
-            let margin = lyric_edge_margin(px(height)).as_f32();
-            let row = 72.0;
-            let count = 13.0;
-            let content = margin * 2.0 + count * row;
-            let max = content - height;
-            let first = compute_lyric_scroll_target(margin, row, 0.0, height, 0.0, max, 0.5);
-            assert_eq!(first, Some(row / 2.0));
-            let last = compute_lyric_scroll_target(
-                margin + (count - 1.0) * row,
-                row,
-                0.0,
-                height,
-                0.0,
-                max,
-                0.5,
-            );
-            assert_eq!(last, Some(max - row / 2.0));
-        }
-    }
     #[test]
     fn blur_strength_scales_the_live_curve_without_restarting_or_blurring_focus() {
         let mut motion = LyricBlurMotion::default();
@@ -460,7 +255,7 @@ mod tests {
         assert!(!motion.animating(t));
     }
     #[test]
-    fn fluid_scroll_springs_are_lightly_underdamped_and_style_aware() {
+    fn scroll_uses_original_springs_and_preserves_damping_ratio_in_bright_mode() {
         use meliora_settings::interface::UiMotionStyle::{Bright, Elegant};
         let lines = vec![
             LrcLine { time_ms: 0, text: "a".into(), translation: None, romanization: None, words: vec![], is_duet: false, is_bg: false },
@@ -469,8 +264,9 @@ mod tests {
         let e = scroll_params_for_style(Some(&lines), Some(1), 600, false, Elegant);
         let b = scroll_params_for_style(Some(&lines), Some(1), 600, false, Bright);
         let zeta = |p: LyricSpringParams| p.damping / (2.0 * (p.stiffness * p.mass).sqrt());
-        assert!(zeta(e) > 0.78 && zeta(e) < 0.88);
-        assert!(zeta(b) > 0.80 && zeta(b) < 0.90);
+        assert_eq!(scroll_params_for_style(Some(&lines), Some(1), 600, true, Elegant),
+            LyricSpringParams::LINE_SEEK);
+        assert!((zeta(e) - zeta(b)).abs() < 1e-6);
         assert!(e.stiffness < b.stiffness);
     }
 }
