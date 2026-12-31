@@ -195,7 +195,7 @@ mod tests {
         let mut pkg = Package {
             tag: "v1.1.0".into(),
             id: 42,
-            via_cli: false,
+            cli_fallback: false,
             size: 3,
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
         };

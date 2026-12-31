@@ -5,12 +5,16 @@ use zed_reqwest::{Client, Response, Url, redirect::Policy};
 
 const API: &str = "repos/Tabris-Ayanami/ListenFree-Next/releases";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 enum Body {
     Http(Response),
     #[cfg(windows)]
-    Cli(tokio::process::Child),
+    Cli {
+        child: tokio::process::Child,
+        buffer: Vec<u8>,
+    },
 }
 
 fn release_host(url: &Url) -> bool {
@@ -80,11 +84,15 @@ async fn open(via_cli: bool, id: Option<u64>) -> Result<Body, Failure> {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| Failure::Network)?;
-        return Ok(Body::Cli(child));
+        return Ok(Body::Cli {
+            child,
+            buffer: vec![0; 64 * 1024],
+        });
     }
     let client = Client::builder()
         .user_agent(concat!("ListenFree-Next/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(6))
+        .read_timeout(READ_TIMEOUT)
         .redirect_policy(Policy::none())
         .https_only(true)
         .no_gzip()
@@ -109,6 +117,14 @@ async fn open(via_cli: bool, id: Option<u64>) -> Result<Body, Failure> {
     Ok(Body::Http(response))
 }
 
+#[cfg(windows)]
+async fn cli_io<T>(io: impl Future<Output = std::io::Result<T>>) -> Result<T, Failure> {
+    tokio::time::timeout(READ_TIMEOUT, io)
+        .await
+        .map_err(|_| Failure::Network)?
+        .map_err(|_| Failure::Network)
+}
+
 async fn transfer(
     mut body: Body,
     dest: &mut (impl AsyncWrite + Unpin),
@@ -116,8 +132,6 @@ async fn transfer(
     mut report: impl FnMut(u64),
 ) -> Result<u64, Failure> {
     let mut total = 0u64;
-    #[cfg(windows)]
-    let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let http;
         let part = match &mut body {
@@ -129,17 +143,12 @@ async fn transfer(
                 http.as_ref()
             }
             #[cfg(windows)]
-            Body::Cli(child) => {
+            Body::Cli { child, buffer } => {
                 use tokio::io::AsyncReadExt;
-                let count = child
-                    .stdout
-                    .as_mut()
-                    .ok_or(Failure::Network)?
-                    .read(&mut buffer)
-                    .await
-                    .map_err(|_| Failure::Network)?;
+                let stdout = child.stdout.as_mut().ok_or(Failure::Network)?;
+                let count = cli_io(stdout.read(buffer)).await?;
                 if count == 0 {
-                    if !child.wait().await.map_err(|_| Failure::Network)?.success() {
+                    if !cli_io(child.wait()).await?.success() {
                         return Err(Failure::Network);
                     }
                     break;
@@ -169,6 +178,23 @@ pub(super) async fn metadata(via_cli: bool) -> Result<Vec<u8>, Failure> {
     .map_err(|_| Failure::Network)?
 }
 
+// A desktop-launched gh may lack HTTPS_PROXY even when Windows has a proxy.
+// Use the system-aware client for the public asset regardless of how the
+// metadata was fetched. Only retry before writing any bytes, for the same ID.
+#[cfg(windows)]
+async fn open_installer(pkg: &super::Package) -> Result<Body, Failure> {
+    let id = Some(pkg.id);
+    let result = tokio::time::timeout(CHECK_TIMEOUT, open(false, id))
+        .await
+        .unwrap_or(Err(Failure::Network));
+    match result {
+        Err(
+            Failure::Network | Failure::RateLimited | Failure::MissingPackage | Failure::Http(_),
+        ) if pkg.cli_fallback => open(true, id).await,
+        other => other,
+    }
+}
+
 #[cfg(windows)]
 pub(super) async fn download(
     pkg: &super::Package,
@@ -176,7 +202,7 @@ pub(super) async fn download(
     progress: &std::sync::atomic::AtomicU8,
 ) -> Result<(), Failure> {
     tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
-        let body = open(pkg.via_cli, Some(pkg.id)).await?;
+        let body = open_installer(pkg).await?;
         let mut out = tokio::io::BufWriter::with_capacity(128 * 1024, file);
         let size = transfer(body, &mut out, pkg.size, |n| {
             progress.store(

@@ -19,7 +19,7 @@ pub(crate) struct Package {
     id: u64,
     size: u64,
     sha256: String,
-    via_cli: bool,
+    cli_fallback: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -107,7 +107,7 @@ fn classify(data: &[u8], current: &str) -> Result<Outcome, Failure> {
         id: asset.id,
         size: asset.size,
         sha256,
-        via_cli: false,
+        cli_fallback: false,
     }))
 }
 
@@ -118,7 +118,7 @@ pub(crate) async fn check() -> Result<Outcome, Failure> {
     if let Ok(bytes) = transport::metadata(true).await {
         let mut result = classify(&bytes, env!("CARGO_PKG_VERSION"))?;
         if let Outcome::Available(pkg) = &mut result {
-            pkg.via_cli = true;
+            pkg.cli_fallback = true;
         }
         return Ok(result);
     }
