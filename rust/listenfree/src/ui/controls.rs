@@ -106,6 +106,9 @@ fn island_glass_rim_overlay(radius: f32, dark: bool) -> impl IntoElement {
         Rgba::new(1.0, 1.0, 1.0, 0.16)
     };
     let clear = Rgba::new(1.0, 1.0, 1.0, 0.0);
+    // GPUI overflow masks are rectangular. Both gradient quads need their
+    // own concentric inner radius, inset by the 1 px rim on all four sides.
+    let highlight = || div().absolute().inset_0().rounded(px((radius - 1.0).max(0.0)));
     div()
         .absolute()
         .inset_0()
@@ -114,14 +117,14 @@ fn island_glass_rim_overlay(radius: f32, dark: bool) -> impl IntoElement {
         .border_1()
         .border_color(border_col)
         .child(
-            div().absolute().inset_0().bg(linear_gradient(
+            highlight().bg(linear_gradient(
                 180.0,
                 linear_color_stop(top_glint, 0.0),
                 linear_color_stop(clear, 0.42),
             )),
         )
         .child(
-            div().absolute().inset_0().bg(linear_gradient(
+            highlight().bg(linear_gradient(
                 0.0,
                 linear_color_stop(bottom_bounce, 0.0),
                 linear_color_stop(clear, 0.20),
