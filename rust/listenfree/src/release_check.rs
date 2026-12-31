@@ -1,11 +1,9 @@
 //! Only GitHub's fixed repository, stable releases and the matching full
 //! installer are eligible. A URL, command or checksum in release notes is never
-//! trusted. The GPUI state holds only public metadata, never a bearer token.
+//! trusted. Reuse an existing GitHub login locally. Public releases also work without any account.
 use semver::Version;
 use serde::Deserialize;
 
-#[cfg(windows)]
-mod credentials;
 #[cfg(windows)]
 mod install;
 mod transport;
@@ -14,16 +12,6 @@ pub(crate) use install::{clean_previous, stage};
 
 const MAX_METADATA: usize = 1024 * 1024;
 const MAX_INSTALLER: u64 = 256 * 1024 * 1024;
-pub(crate) const TOKEN_PAGE: &str = "https://github.com/settings/personal-access-tokens/new?name=ListenFree%20Next%20updates&target_name=Tabris-Ayanami&contents=read";
-
-#[derive(Debug, PartialEq, Clone, Copy)]
-enum Source {
-    Anonymous,
-    #[cfg(windows)]
-    Credential,
-    #[cfg(windows)]
-    Cli,
-}
 
 #[derive(Debug, PartialEq, Clone)]
 pub(crate) struct Package {
@@ -31,7 +19,7 @@ pub(crate) struct Package {
     id: u64,
     size: u64,
     sha256: String,
-    source: Source,
+    via_cli: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -42,9 +30,7 @@ pub(crate) enum Outcome {
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub(crate) enum Failure {
-    AccessRequired,
-    CredentialStore,
-    Cancelled,
+    RateLimited,
     MissingPackage,
     Network,
     Http(u16),
@@ -72,7 +58,7 @@ struct Asset {
     digest: Option<String>,
 }
 
-fn classify(data: &[u8], current: &str, source: Source) -> Result<Outcome, Failure> {
+fn classify(data: &[u8], current: &str) -> Result<Outcome, Failure> {
     if data.len() > MAX_METADATA {
         return Err(Failure::Network);
     }
@@ -121,37 +107,23 @@ fn classify(data: &[u8], current: &str, source: Source) -> Result<Outcome, Failu
         id: asset.id,
         size: asset.size,
         sha256,
-        source,
+        via_cli: false,
     }))
 }
 
 pub(crate) async fn check() -> Result<Outcome, Failure> {
-    let current = env!("CARGO_PKG_VERSION");
+    // Do not export or store account tokens. Only let an existing gh session
+    // handle its own authenticated requests. A missing CLI never blocks updates.
     #[cfg(windows)]
-    {
-        if let Some(token) = credentials::read()? {
-            let data = transport::metadata(Source::Credential, Some(&token)).await?;
-            return classify(&data, current, Source::Credential);
+    if let Ok(bytes) = transport::metadata(true).await {
+        let mut result = classify(&bytes, env!("CARGO_PKG_VERSION"))?;
+        if let Outcome::Available(pkg) = &mut result {
+            pkg.via_cli = true;
         }
-        // Existing v1 users can retain their logged-in session. No gh install,
-        // CLI login, token export or broad fallback if a saved token is denied.
-        if let Ok(bytes) = transport::metadata(Source::Cli, None).await {
-            return classify(&bytes, current, Source::Cli);
-        }
+        return Ok(result);
     }
-    let bytes = transport::metadata(Source::Anonymous, None).await?;
-    classify(&bytes, current, Source::Anonymous)
-}
-
-#[cfg(windows)]
-pub(crate) async fn authorize(owner: isize, chinese: bool) -> Result<Outcome, Failure> {
-    let token = tokio::task::spawn_blocking(move || credentials::prompt(owner, chinese))
-        .await
-        .map_err(|_| Failure::CredentialStore)??;
-    let data = transport::metadata(Source::Credential, Some(&token)).await?;
-    let result = classify(&data, env!("CARGO_PKG_VERSION"), Source::Credential)?;
-    credentials::save(&token)?;
-    Ok(result)
+    let bytes = transport::metadata(false).await?;
+    classify(&bytes, env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]
@@ -168,7 +140,7 @@ mod tests {
     }
 
     fn parse(sample: &serde_json::Value, current: &str) -> Result<Outcome, Failure> {
-        classify(sample.to_string().as_bytes(), current, Source::Anonymous)
+        classify(sample.to_string().as_bytes(), current)
     }
 
     #[test]
@@ -219,10 +191,7 @@ mod tests {
         ] {
             assert_eq!(parse(&release(tag), "1.0.0"), Err(Failure::MissingPackage));
         }
-        assert_eq!(
-            classify(b"{}", "1.0.0", Source::Anonymous),
-            Err(Failure::Network)
-        );
+        assert_eq!(classify(b"{}", "1.0.0"), Err(Failure::Network));
     }
 
     #[tokio::test]

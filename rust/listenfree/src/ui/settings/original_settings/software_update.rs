@@ -2,9 +2,8 @@
 //! becomes an explicit Update & restart action only for a verified newer release.
 use super::L;
 use crate::release_check::{self, Failure, Outcome, Package};
-use gpui::{App, Global, PromptButton, PromptLevel, Window};
+use gpui::{App, Global};
 use meliora_core::toasts::{Toast, emit_toast};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     sync::{
         Arc,
@@ -18,7 +17,6 @@ pub(super) enum Status {
     #[default]
     Idle,
     Checking,
-    Authorizing,
     Ready(Package),
     Current(String),
     Failed(Failure),
@@ -35,10 +33,6 @@ impl Status {
     pub(super) fn button(&self, zh: bool) -> (&'static str, bool) {
         let (label, enabled) = match self {
             Self::Checking => (L("检查中…", "Checking…"), false),
-            Self::Authorizing => (L("授权中…", "Authorizing…"), false),
-            Self::Failed(
-                Failure::AccessRequired | Failure::Cancelled | Failure::CredentialStore,
-            ) => (L("授权", "Authorize"), true),
             Self::Ready(_) => (L("更新并重启", "Update & restart"), true),
             Self::Downloading(_) => (L("下载中…", "Downloading…"), false),
             Self::Installing => (L("安装中…", "Installing…"), false),
@@ -51,7 +45,6 @@ impl Status {
         let message = match self {
             Self::Idle => return None,
             Self::Checking => L("正在检查 GitHub 最新版本…", "Checking GitHub for updates…"),
-            Self::Authorizing => L("等待私有仓库授权…", "Waiting for authorization…"),
             Self::Ready(pkg) => {
                 return Some(if zh {
                     format!(
@@ -93,13 +86,9 @@ impl Status {
                 "Verified. Saving progress and preparing to restart…",
             ),
             Self::Failed(failure) => match failure {
-                Failure::AccessRequired | Failure::Cancelled => L(
-                    "私有仓库需要授权。请使用有访问权的账号，令牌只需此仓库的 Contents 读取权限。",
-                    "Private release. Authorize with a fine-grained token for this repository (Contents read-only).",
-                ),
-                Failure::CredentialStore => L(
-                    "无法使用 Windows 凭据管理器，请检查后重试。",
-                    "Windows Credential Manager is unavailable. Check it and retry.",
+                Failure::RateLimited => L(
+                    "GitHub 请求次数已达上限，请稍后重试或打开下载页面。",
+                    "GitHub rate limit reached. Retry later or open the download page.",
                 ),
                 Failure::MissingPackage => L(
                     "未找到带 SHA-256 的稳定版 Windows x64 安装包。",
@@ -145,7 +134,6 @@ impl Status {
 fn report(cx: &mut App, result: Status, zh: bool) {
     if let Some(text) = result.detail(zh) {
         match result {
-            Status::Failed(Failure::Cancelled) => {}
             Status::Failed(_) => emit_toast(Toast::warning(text.into())),
             _ => emit_toast(Toast::info(text.into())),
         }
@@ -153,7 +141,7 @@ fn report(cx: &mut App, result: Status, zh: bool) {
     cx.set_global(result);
 }
 
-pub(super) fn activate(zh: bool, window: &mut Window, cx: &mut App) {
+pub(super) fn activate(zh: bool, cx: &mut App) {
     if !status(cx).button(zh).1 {
         return;
     }
@@ -161,52 +149,9 @@ pub(super) fn activate(zh: bool, window: &mut Window, cx: &mut App) {
         download(pkg.clone(), zh, cx);
         return;
     }
-    let prompt = if matches!(
-        status(cx),
-        Status::Failed(Failure::AccessRequired | Failure::Cancelled | Failure::CredentialStore)
-    ) {
-        let Ok(handle) = window.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
-            return;
-        };
-        let hwnd = raw.hwnd.get();
-        let reply = window.prompt(
-            PromptLevel::Info,
-            L("授权读取私有更新","Authorize private updates").get(zh),
-            Some(L("选择 Only select repositories → ListenFree-Next，权限设为 Contents 只读。创建后回到这里点「授权」→「输入令牌」。验证通过后保存至本机 Windows 凭据管理器，可在那里删除。无需安装 GitHub CLI。",
-                "Choose Only select repositories → ListenFree-Next with Contents read-only. Return to Authorize → Enter token. Verified tokens are saved in Windows Credential Manager on this PC, where you can remove them.").get(zh)),
-            &[
-                PromptButton::cancel(L("取消","Cancel").get(zh)),
-                PromptButton::new(L("创建令牌","Create token").get(zh)),
-                PromptButton::new(L("输入令牌","Enter token").get(zh)),
-            ],cx);
-        Some((reply, hwnd))
-    } else {
-        None
-    };
-    cx.set_global(if prompt.is_some() {
-        Status::Authorizing
-    } else {
-        Status::Checking
-    });
+    cx.set_global(Status::Checking);
     cx.spawn(async move |cx| {
-        let job = if let Some((reply, hwnd)) = prompt {
-            let choice = reply.await.ok();
-            if choice != Some(2) {
-                cx.update(|cx| {
-                    if choice == Some(1) {
-                        cx.open_url(release_check::TOKEN_PAGE);
-                    }
-                    cx.set_global(Status::Failed(Failure::Cancelled));
-                });
-                return;
-            }
-            meliora_core::RUNTIME.spawn(release_check::authorize(hwnd, zh))
-        } else {
-            meliora_core::RUNTIME.spawn(release_check::check())
-        };
+        let job = meliora_core::RUNTIME.spawn(release_check::check());
         let result = match job.await.unwrap_or(Err(Failure::Network)) {
             Ok(Outcome::Available(pkg)) => Status::Ready(pkg),
             Ok(Outcome::UpToDate(tag)) => Status::Current(tag),

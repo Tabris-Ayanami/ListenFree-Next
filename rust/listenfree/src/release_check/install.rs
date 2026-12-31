@@ -183,7 +183,7 @@ impl Staged {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::release_check::{Outcome, Source, classify};
+    use crate::release_check::{Outcome, classify};
 
     #[test]
     fn verify_real_file_deny_overwrite_and_reject_mismatch() {
@@ -195,8 +195,8 @@ mod tests {
         let mut pkg = Package {
             tag: "v1.1.0".into(),
             id: 42,
+            via_cli: false,
             size: 3,
-            source: Source::Anonymous,
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
         };
         let lock = verify(&guard.0, &pkg).unwrap();
@@ -211,10 +211,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "downloads and verifies the real latest private asset, never executes it"]
+    #[ignore = "downloads and verifies the latest public asset, never executes it"]
     async fn download_latest_installer() {
-        let data = transport::metadata(Source::Cli, None).await.unwrap();
-        let Outcome::Available(pkg) = classify(&data, "0.0.0", Source::Cli).unwrap() else {
+        let data = transport::metadata(false).await.unwrap();
+        let Outcome::Available(pkg) = classify(&data, "0.0.0").unwrap() else {
             panic!()
         };
         let path =

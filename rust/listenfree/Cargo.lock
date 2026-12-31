@@ -4373,7 +4373,6 @@ dependencies = [
  "xxhash-rust",
  "zbus",
  "zed-reqwest",
- "zeroize",
 ]
 
 [[package]]

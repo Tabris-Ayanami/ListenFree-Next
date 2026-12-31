@@ -2,7 +2,7 @@
 
 **当前由 Antigravity 接手本机 Windows 开发，Codex 自动开发已暂停，Dot 保持暂停。** 先读[接手说明](docs/antigravity-handoff.md)。用户暂缓桌面交互验收，期间只做不打扰桌面的开发和隔离静音测试。
 
-本地 `codex/local-next` 跟踪 `origin/dot/rust-gpui`，两端沿用同一条开发历史。通过验收后将提交快进推送到 `dot/rust-gpui`。普通修改直接本地提交，重要架构、依赖和 GPU 改动在临时分支验证后合回。可分配独立模块并行开发，由主代理负责接口、整合与实机验收。保留已有成果，不推送或改动 `main`、冻结的 `dot/native-dev` 或其他远端分支。详见 [协作规范](docs/collaboration.md)。
+本地 `main` 跟踪 `origin/main`，GitHub 仅保留这一条分支。开发改动先在本地提交，重要架构、依赖和 GPU 改动可用本地临时分支验证后合回。保留已有成果，按用户授权把验收通过的提交快进推送到 `main`。版本通过标签和 Release 保留。详见 [协作规范](docs/collaboration.md)。
 
 主体 Rust + GPUI + 已验 Meliora d536f5d405ef69b8b800bfb32e76700fbb10d9e4；不再大规模选型或扩展 C++ 自研路径。正式工作区 `rust/listenfree/`；旧补丁存档，不追加产品 UI patch。先读 [架构](docs/architecture.md)、[产品](docs/product.md)、[验收](docs/validation.md)、[开发计划](docs/development-plan.md) 和 [协作](docs/collaboration.md)。完整功能以正式程序入口交付：布局、业务、真实数据、交互、动效与必要验收一次完成。使用增量构建和缓存，连续推进相关模块，停止无收益独立模拟和重复报告。
 

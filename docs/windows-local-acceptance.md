@@ -5,7 +5,7 @@
 ## 构建（MSVC 首选）
 
 1. 在 Windows x64 安装 Git、Rustup、CMake、Visual Studio 2026 或兼容的 MSVC C++ 生成工具（含 x64 工具及 Windows SDK）。已有环境无需重装。在 x64 Developer PowerShell 执行 `rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal` 和 `rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-msvc`。这些是用户自行执行的先决条件，不由 Dot 安装或改权限。
-2. 在 `ListenFree-Next-local` 的 `codex/local-next` 工作树操作，旧版 Qt 与 main 保持只读。使用 VS x64 Developer PowerShell，核实 `cl.exe`、`link.exe`、`cmake.exe` 与 Windows SDK `rc.exe` 的实际路径。工作区 `rust/listenfree`，无需重放旧产品补丁。不要复制旧 `.env`。
+2. 在 `ListenFree-Next-local` 的 `main` 工作树操作，旧版 Qt 保持只读。使用 VS x64 Developer PowerShell，核实 `cl.exe`、`link.exe`、`cmake.exe` 与 Windows SDK `rc.exe` 的实际路径。工作区 `rust/listenfree`，无需重放旧产品补丁。不要复制旧 `.env`。
 3. 在仓库根运行 `./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2`（在 x64 Developer PowerShell 中，不改变系统执行策略）。首次联网构建不要加 `-Offline`；如需离线构建，先在联网时从仓库根预取两个独立锁文件的依赖：
 
    ```powershell

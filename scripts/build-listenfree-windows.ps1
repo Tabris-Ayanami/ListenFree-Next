@@ -20,7 +20,7 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Enviro
 }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $source = Join-Path $root 'rust/listenfree'
-if (-not (Test-Path -LiteralPath (Join-Path $source 'Cargo.toml') -PathType Leaf)) { throw 'Formal Rust workspace missing; expected rust/listenfree on codex/local-next.' }
+if (-not (Test-Path -LiteralPath (Join-Path $source 'Cargo.toml') -PathType Leaf)) { throw 'Formal Rust workspace missing; expected rust/listenfree/Cargo.toml.' }
 if (Test-Path -LiteralPath (Join-Path $source '.env')) { throw 'Refusing to build with a .env file in the source workspace.' }
 if (!$env:VSCMD_ARG_TGT_ARCH) {
     $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'

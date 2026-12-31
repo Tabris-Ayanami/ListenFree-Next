@@ -1,18 +1,16 @@
 # ListenFree Next
 
-**Rust + GPUI + Meliora，Windows x64**。本地开发主线 `codex/local-next`；`main` 稳定、`dot/native-dev` 冻结。正式源码维护工作区为 [rust/listenfree](rust/listenfree/README.md)，固定上游 Meliora v0.0.9；不再叠加 UI patch。最终视觉、控件顺序和交互以 ListenFree 为准，Apple Music 仅供材质和动效参考。
+**Rust + GPUI + Meliora，Windows x64**。本地与 GitHub 共用 `main` 主线。正式源码维护工作区为 [rust/listenfree](rust/listenfree/README.md)，固定上游 Meliora v0.0.9；不再叠加 UI patch。最终视觉、控件顺序和交互以 ListenFree 为准，Apple Music 仅供材质和动效参考。
 
 ## Windows 安装与升级
 
-从 v1.1.0 起，打开设置中的「检查软件更新」。发现新版后点「更新并重启」，播放器会在后台下载完整安装包，核对版本、文件名、大小及 [GitHub 发布资产的 SHA-256](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)。校验成功后保存下载进度、退出播放核心、原目录升级并重启。手动下载入口保留。安装包没有 Authenticode 签名，安装包与预期摘要均来自同一私有仓库，仅供仓库内个人使用。
+[下载最新 Windows x64 安装包和校验文件](https://github.com/Tabris-Ayanami/ListenFree-Next/releases/latest) · [当前版本 v1.1.0 安装包](https://github.com/Tabris-Ayanami/ListenFree-Next/releases/download/v1.1.0/ListenFree-Next-v1.1.0-windows-x64-setup.exe)
 
-**首次安装或从 v1.0.0 过渡**。旧版只能发现新版。请完全退出托盘里的播放器及后台核心，从[私有发布页](https://github.com/Tabris-Ayanami/ListenFree-Next/releases/latest)下载一次新版 Windows x64 安装包，可用 `Get-FileHash -Algorithm SHA256` 对照 `SHA256SUMS.txt`。运行安装包并选择现有程序目录。安装到当前用户，沿用同目录的 `ListenFreeNextPreview-data`，卸载也会保留该目录。请勿指向个人音乐目录。
+公开下载无需 GitHub 账号或 GitHub CLI。首次安装或从 v1.0.0 升级时，请完全退出托盘里的播放器和后台核心，运行安装包。升级请选择原程序目录，保留同目录下的 `ListenFreeNextPreview-data`。卸载也会保留这个数据目录。
 
-### 私有更新授权
+从 v1.1.0 起，打开设置中的「检查软件更新」，发现新版后点「更新并重启」。播放器会下载完整安装包，核对版本、文件名、大小及 [GitHub 返回的 SHA-256](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)，校验后保存下载进度、退出播放核心、原目录升级并重启。公开发布无需创建令牌。已有 GitHub CLI 登录可继续使用。
 
-1. 已登录的 [GitHub CLI](https://cli.github.com/manual/gh_api) 可沿用原有会话。没有 CLI 时点击「检查」→「授权」→「创建令牌」。浏览器会前往 GitHub 的[细粒度令牌](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)页面。使用有权限的仓库所有者账号，选择 `Only select repositories` 下的 `ListenFree-Next`，只授予 `Contents: Read-only`。仅协作者身份可能受 GitHub 对细粒度令牌的限制。
-2. 回到「授权」→「输入令牌」，在 Windows 弹窗的密码栏粘贴细粒度令牌。不要输入账号密码。通过 GitHub 验证后保存到当前用户本机 Windows 凭据管理器。令牌过期可重新授权。
-3. 可在 Windows 凭据管理器 → Windows 凭据 → 普通凭据删除 `ListenFreeNext:github:Tabris-Ayanami/ListenFree-Next:updates`，再在 GitHub 撤销令牌。令牌不随便携目录、配置导出或安装包流转。
+安装包未做 Authenticode 签名。手动下载可用 `Get-FileHash -Algorithm SHA256` 对照 `SHA256SUMS.txt`。安装包与摘要出自同一仓库。依赖许可及源码说明见[上游来源与归属](rust/listenfree/UPSTREAM.md)。
 
 ## 本地播放器构建
 
@@ -39,11 +37,11 @@ rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-m
 2. **P1**：独立后台播放、下一首预解析、无缝切歌、快速恢复及极限性能。
 3. **P2**：功能与视觉完整后做 Qt 同条件性能对照，再集中实测瓶颈优化。用户已本地编译成功，约 70MB 内存差为初步观察，不是同条件结论。
 
-Antigravity 接手本地开发，先读[交接文档](docs/antigravity-handoff.md)、[长期开发计划](docs/development-plan.md)和[协作规范](docs/collaboration.md)。普通模块直接在开发主线提交，重要架构验证后合并；无额外付费、无权限变更、无正式发行。
+Antigravity 接手本地开发，先读[交接文档](docs/antigravity-handoff.md)、[长期开发计划](docs/development-plan.md)和[协作规范](docs/collaboration.md)。普通模块直接在开发主线提交，重要架构验证后合并。
 
 旧补丁重放 `scripts/prepare-meliora-preview.sh` 只供历史复现，新的产品代码直接修改 Rust 工作区，且保留此前的 PR 与验收证据。此前 C++ 代码仍可查看但不是新播放器入口。
 
 - [产品](docs/product.md) · [架构](docs/architecture.md) · [验收](docs/validation.md) · [协作](docs/collaboration.md)
 - [Windows 本地验收](docs/windows-local-acceptance.md) · [上游底座核验](docs/rust-gpui-evaluation.md) · [历史真实播放/交互证据](docs/rust-gpui-smoke.md)
 - [SourceHost](rust/sourcehost/README.md) · [合成在线队列与安全边界](docs/sourcehost-parent-broker.md)
-- [旧 C++ 归档](https://github.com/Tabris-Ayanami/ListenFree-Next/tree/dot/native-dev)
+- [旧 C++ 归档](https://github.com/Tabris-Ayanami/ListenFree-Next/tree/5be175f3f1f8c796564a74c13b8b0777de0b572a)

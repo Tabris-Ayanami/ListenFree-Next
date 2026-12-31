@@ -1,4 +1,4 @@
-use super::{Failure, MAX_METADATA, Source};
+use super::{Failure, MAX_METADATA};
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use zed_reqwest::{Client, Response, Url, redirect::Policy};
@@ -31,31 +31,33 @@ fn release_host(url: &Url) -> bool {
 fn status(response: &Response) -> Result<(), Failure> {
     match response.status().as_u16() {
         200 => Ok(()),
+        429 => Err(Failure::RateLimited),
         403 if response
             .headers()
             .get("x-ratelimit-remaining")
             .is_some_and(|v| v == "0") =>
         {
-            Err(Failure::Http(403))
+            Err(Failure::RateLimited)
         }
-        401 | 403 | 404 => Err(Failure::AccessRequired),
+        404 => Err(Failure::MissingPackage),
         code => Err(Failure::Http(code)),
     }
 }
 
-async fn open(source: Source, token: Option<&str>, id: Option<u64>) -> Result<Body, Failure> {
+async fn open(via_cli: bool, id: Option<u64>) -> Result<Body, Failure> {
+    #[cfg(not(windows))]
+    let _ = via_cli;
     let (path, accept) = match id {
         Some(id) => (format!("{API}/assets/{id}"), "application/octet-stream"),
         None => (format!("{API}/latest"), "application/vnd.github+json"),
     };
     #[cfg(windows)]
-    if source == Source::Cli {
+    if via_cli {
         use std::{path::PathBuf, process::Stdio};
-        let path_to_gh =
-            PathBuf::from(std::env::var_os("ProgramFiles").ok_or(Failure::AccessRequired)?)
-                .join(r"GitHub CLI\gh.exe");
+        let path_to_gh = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(Failure::Network)?)
+            .join(r"GitHub CLI\gh.exe");
         if !path_to_gh.is_absolute() || !path_to_gh.is_file() {
-            return Err(Failure::AccessRequired);
+            return Err(Failure::Network);
         }
         // Let gh authenticate its own requests. Never invoke a shell, read
         // its token, use a PATH executable or open an interactive CLI prompt.
@@ -77,7 +79,7 @@ async fn open(source: Source, token: Option<&str>, id: Option<u64>) -> Result<Bo
             .creation_flags(0x0800_0000)
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| Failure::AccessRequired)?;
+            .map_err(|_| Failure::Network)?;
         return Ok(Body::Cli(child));
     }
     let client = Client::builder()
@@ -88,12 +90,9 @@ async fn open(source: Source, token: Option<&str>, id: Option<u64>) -> Result<Bo
         .no_gzip()
         .build()
         .map_err(|_| Failure::Network)?;
-    let mut req = client
+    let req = client
         .get(format!("https://api.github.com/{path}"))
         .header("Accept", accept);
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
-    }
     let mut response = req.send().await.map_err(|_| Failure::Network)?;
     if id.is_some() && response.status().as_u16() == 302 {
         let url = response
@@ -141,7 +140,7 @@ async fn transfer(
                     .map_err(|_| Failure::Network)?;
                 if count == 0 {
                     if !child.wait().await.map_err(|_| Failure::Network)?.success() {
-                        return Err(Failure::AccessRequired);
+                        return Err(Failure::Network);
                     }
                     break;
                 }
@@ -159,10 +158,10 @@ async fn transfer(
     Ok(total)
 }
 
-pub(super) async fn metadata(source: Source, token: Option<&str>) -> Result<Vec<u8>, Failure> {
+pub(super) async fn metadata(via_cli: bool) -> Result<Vec<u8>, Failure> {
     tokio::time::timeout(CHECK_TIMEOUT, async {
         let mut data = Vec::new();
-        let body = open(source, token, None).await?;
+        let body = open(via_cli, None).await?;
         transfer(body, &mut data, MAX_METADATA as u64, |_| {}).await?;
         Ok(data)
     })
@@ -177,12 +176,7 @@ pub(super) async fn download(
     progress: &std::sync::atomic::AtomicU8,
 ) -> Result<(), Failure> {
     tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
-        let token = match pkg.source {
-            Source::Credential => Some(super::credentials::read()?.ok_or(Failure::AccessRequired)?),
-            _ => None,
-        };
-        let body = open(pkg.source, token.as_ref().map(|t| t.as_str()), Some(pkg.id)).await?;
-        drop(token);
+        let body = open(pkg.via_cli, Some(pkg.id)).await?;
         let mut out = tokio::io::BufWriter::with_capacity(128 * 1024, file);
         let size = transfer(body, &mut out, pkg.size, |n| {
             progress.store(

@@ -2046,7 +2046,7 @@ impl OriginalSettings {
             }),
             "updates.checkManually" => {
                 #[cfg(all(windows, feature = "online_sources"))]
-                software_update::activate(zh(self.settings.read(cx)), window, cx);
+                software_update::activate(zh(self.settings.read(cx)), cx);
                 #[cfg(not(all(windows, feature = "online_sources")))]
                 meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
                     L("此构建不支持应用内更新，请使用下方下载页面。",

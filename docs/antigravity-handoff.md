@@ -6,18 +6,18 @@
 
 ## 1. 从这里开始
 
-在 PowerShell 中打开本地工作树。不要切换到旁边的 `ListenFree-Next`，那里检出的是 `main`。
+在 PowerShell 中打开本地工作树。请确认工作树为 `ListenFree-Next-local`。
 
 ```powershell
 Set-Location -LiteralPath 'F:\player\lx-music-desktop-master\ListenFree-Next-local'
 git status -sb
 git worktree list
 git log -5 --oneline
-git fetch origin dot/rust-gpui
-git rev-list --left-right --count origin/dot/rust-gpui...HEAD
+git fetch origin main
+git rev-list --left-right --count origin/main...HEAD
 ```
 
-- 本地 `codex/local-next` 跟踪 [origin/dot/rust-gpui](https://github.com/Tabris-Ayanami/ListenFree-Next/tree/dot/rust-gpui)，共用同一条开发历史。上面最后两个数分别是远端独有、本地独有的提交数。若远端领先或有未提交改动，先查明并保留，禁止强推或硬重置。
+- 本地 `main` 跟踪 [origin/main](https://github.com/Tabris-Ayanami/ListenFree-Next/tree/main)，共用同一条开发历史。上面最后两个数分别是远端独有、本地独有的提交数。若远端领先或有未提交改动，先查明并保留，禁止强推或硬重置。
 - 正式工作区 [rust/listenfree](../rust/listenfree/README.md)，下文 `ui/` 指 `rust/listenfree/src/ui/`。技术路线固定为 Rust、GPUI、Meliora 和自定义 GPU Shader。音源宿主在 `rust/sourcehost/`。不重放旧版 UI 补丁，不引入第二套 GPUI。
 - 原版只读。QML 在 `..\ListenFree-desktop\music_player_desktop\`，控制器在 `..\ListenFree-desktop\src\qmlbridge\`。两者是同级源码目录。请先对照 `AppShell.qml`、`components/AppTheme.qml`、对应组件、控制器与 Shader，再改尺寸、排列、时序或交互。Apple Music 只作光学和动效参考。
 - 必读 [AGENTS](../AGENTS.md)、[协作规范](collaboration.md)、[架构](architecture.md)、[产品](product.md)、[开发计划](development-plan.md)、[验收标准](validation.md)。下文记录现场进度，历史文档中的云端限制或待办可能已过时。
@@ -87,7 +87,7 @@ Python 的无尽模式和历史测试在 Windows 需 psutil。离线缺依赖时
 ### 本地更新与存储保留规则（2026-12-28 确立）
 
 1. **单一便携目录（不再复制 C 盘副本）**：所有验证通过的 Release 构建直接原子覆盖到 F 盘 `artifacts/ListenFree-Next/`，桌面 `ListenFree Next.lnk` 固定指向该目录。
-2. **源码与历史回退由 GitHub 托管**：每次验收通过即 `git push origin HEAD:refs/heads/dot/rust-gpui`，本地不再囤积历史 `artifacts/windows-x64-local-*`、测试快照、日志或 `.listenfree-next-*` 回退副本；`update-listenfree-portable.ps1` 在新版本 SHA-256 校验通过后自动清理临时 staging/previous 与本次 `windows-x64-local-*` 源目录（仅当明确传入 `-KeepBackup` 时保留）。
+2. **源码与历史回退由 GitHub 托管**：每次验收通过即 `git push origin HEAD:refs/heads/main`，本地不再囤积历史 `artifacts/windows-x64-local-*`、测试快照、日志或 `.listenfree-next-*` 回退副本；`update-listenfree-portable.ps1` 在新版本 SHA-256 校验通过后自动清理临时 staging/previous 与本次 `windows-x64-local-*` 源目录（仅当明确传入 `-KeepBackup` 时保留）。
 3. **用户运行数据与源码严格分离**：`ListenFreeNextPreview-data/` 存有本地曲库 DB、歌单、设置、导入的洛雪 JS 音源与账号凭据，**不会上传到 GitHub**，每次更新必须原位保留。
 4. **Cargo 缓存裁剪**：只保留 `--target x86_64-pc-windows-msvc` 所需增量缓存；避免使用无 `--target` 的默认三元组编译，测试完成后定期清理过期的 `target/debug`、`target/release` 及旧哈希 `.pdb`。
 
@@ -96,7 +96,7 @@ Python 的无尽模式和历史测试在 Windows 需 psutil。离线缺依赖时
 ```powershell
 ./scripts/update-listenfree-portable.ps1 -Bundle $bundle -DesktopShortcut
 git status -sb
-git diff --check origin/dot/rust-gpui..HEAD
+git diff --check origin/main..HEAD
 ```
 
-更新脚本返回的 `Previous` 是本机回退副本，可能含私人配置。不要上传或覆盖新数据。确认提交范围与远端历史后，按既有授权执行 `git push origin HEAD:refs/heads/dot/rust-gpui`，再核对远端提交。禁止修改 `main`、`dot/native-dev`、其他远端分支、工作流、权限和计费。禁止公开发行、额外付费、上传私人音乐、歌词、脚本、凭据或日志。原版 Qt 始终只读。
+更新脚本返回的 `Previous` 是本机回退副本，可能含私人配置。不要上传或覆盖新数据。确认提交范围与远端历史后，按既有授权执行 `git push origin HEAD:refs/heads/main`，再核对远端提交。禁止另建远端分支或修改工作流、权限和计费。禁止公开发行、额外付费、上传私人音乐、歌词、脚本、凭据或日志。原版 Qt 始终只读。
