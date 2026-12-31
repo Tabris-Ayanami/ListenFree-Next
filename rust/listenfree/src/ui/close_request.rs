@@ -19,12 +19,20 @@ pub(crate) fn pending(cx: &App) -> bool {
 /// or restarting just the GUI in independent-core acceptance mode. The host
 /// must confirm shutdown off the UI thread before the window is destroyed.
 pub(crate) fn quit_player(cx: &mut App) {
-    if pending(cx) { return; }
+    prepare_to_quit(cx, Box::new(|ready, cx| {
+        if ready { cx.quit(); }
+    }));
+}
+
+/// Share the explicit Quit barrier with installation. Neither a download
+/// timeout nor a failed core acknowledgement may start the installer.
+pub(crate) fn prepare_to_quit(cx: &mut App, done: Box<dyn FnOnce(bool, &mut App)>) {
+    if pending(cx) { done(false, cx); return; }
     #[cfg(feature="online_sources")]
     if let Some(mut idle)=crate::ui::downloads::pause_for_quit(cx){
         cx.set_global(PlayerQuitPending(true));
         cx.spawn(async move|cx|{
-            let done=meliora_core::RUNTIME.spawn(async move{
+            let saved=meliora_core::RUNTIME.spawn(async move{
                 tokio::time::timeout(std::time::Duration::from_secs(30),async{
                     loop{
                         if *idle.borrow_and_update(){break true;}
@@ -34,7 +42,12 @@ pub(crate) fn quit_player(cx: &mut App) {
             }).await.unwrap_or(false);
             let _=cx.update(|cx|{
                 cx.set_global(PlayerQuitPending(false));
-                if done{quit_player(cx);}else{emit_toast(Toast::warning("下载任务仍在安全保存，请稍后重试退出 / Downloads are still safely finalizing; retry exit.".into()));}
+                if saved {
+                    prepare_to_quit(cx, done);
+                } else {
+                    emit_toast(Toast::warning("下载任务仍在安全保存，请稍后重试退出 / Downloads are still safely finalizing; retry exit.".into()));
+                    done(false, cx);
+                }
             });
         }).detach();
         return;
@@ -44,11 +57,12 @@ pub(crate) fn quit_player(cx: &mut App) {
         Ok(ticket) => ticket.flatten(),
         Err(error) => {
             report_quit_failure(&error, cx);
+            done(false, cx);
             return;
         }
     };
     let Some(ticket) = ticket else {
-        cx.quit();
+        done(true, cx);
         return;
     };
     cx.set_global(PlayerQuitPending(true));
@@ -58,8 +72,11 @@ pub(crate) fn quit_player(cx: &mut App) {
         let _ = cx.update(|cx| {
             cx.set_global(PlayerQuitPending(false));
             match result {
-                Ok(()) => cx.quit(),
-                Err(error) => report_quit_failure(&error, cx),
+                Ok(()) => done(true, cx),
+                Err(error) => {
+                    report_quit_failure(&error, cx);
+                    done(false, cx);
+                }
             }
         });
     }).detach();

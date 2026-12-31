@@ -4,11 +4,15 @@
 
 ## Windows 安装与升级
 
-从[私有发布页](https://github.com/Tabris-Ayanami/ListenFree-Next/releases/latest)下载 `ListenFree-Next-v1.0.0-windows-x64-setup.exe` 及 `SHA256SUMS.txt`，用 `Get-FileHash -Algorithm SHA256` 核对安装包。安装包未签名，仅供本仓库内的个人使用，未取得对外再分发许可。
+从 v1.1.0 起，打开设置中的「检查软件更新」。发现新版后点「更新并重启」，播放器会在后台下载完整安装包，核对版本、文件名、大小及 [GitHub 发布资产的 SHA-256](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)。校验成功后保存下载进度、退出播放核心、原目录升级并重启。手动下载入口保留。安装包没有 Authenticode 签名，安装包与预期摘要均来自同一私有仓库，仅供仓库内个人使用。
 
-安装程序仅安装到当前用户。升级前请退出主程序及后台播放核心，再将安装包安装到同一目录。原有便携用户可以选择包含 `ListenFreeNext.portable` 的原程序目录。程序继续使用同目录的 `ListenFreeNextPreview-data`，卸载也保留该目录。不要把安装程序指向个人音乐目录。
+**首次安装或从 v1.0.0 过渡**。旧版只能发现新版。请完全退出托盘里的播放器及后台核心，从[私有发布页](https://github.com/Tabris-Ayanami/ListenFree-Next/releases/latest)下载一次新版 Windows x64 安装包，可用 `Get-FileHash -Algorithm SHA256` 对照 `SHA256SUMS.txt`。运行安装包并选择现有程序目录。安装到当前用户，沿用同目录的 `ListenFreeNextPreview-data`，卸载也会保留该目录。请勿指向个人音乐目录。
 
-在设置中选择「检查软件更新」。Windows 版可使用默认安装位置的 [GitHub CLI](https://cli.github.com/manual/gh_api) 和已有的登录状态读取本仓库最新稳定版，不在应用里保存令牌。未登录时可选择「打开下载页面」，在浏览器用有权访问的账号登录。GitHub 对[未授权的私有资源可能返回 404](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)。更新需手动运行完整安装包，保持主程序、独立核心和音源宿主同步。
+### 私有更新授权
+
+1. 已登录的 [GitHub CLI](https://cli.github.com/manual/gh_api) 可沿用原有会话。没有 CLI 时点击「检查」→「授权」→「创建令牌」。浏览器会前往 GitHub 的[细粒度令牌](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)页面。使用有权限的仓库所有者账号，选择 `Only select repositories` 下的 `ListenFree-Next`，只授予 `Contents: Read-only`。仅协作者身份可能受 GitHub 对细粒度令牌的限制。
+2. 回到「授权」→「输入令牌」，在 Windows 弹窗的密码栏粘贴细粒度令牌。不要输入账号密码。通过 GitHub 验证后保存到当前用户本机 Windows 凭据管理器。令牌过期可重新授权。
+3. 可在 Windows 凭据管理器 → Windows 凭据 → 普通凭据删除 `ListenFreeNext:github:Tabris-Ayanami/ListenFree-Next:updates`，再在 GitHub 撤销令牌。令牌不随便携目录、配置导出或安装包流转。
 
 ## 本地播放器构建
 

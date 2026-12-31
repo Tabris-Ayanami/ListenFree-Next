@@ -1181,6 +1181,9 @@ fn main_inner() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     let handoff_wait = enforce_single_instance()?;
 
+    #[cfg(all(windows, feature = "online_sources"))]
+    release_check::clean_previous();
+
     // Select an explicitly marked portable profile before any log/settings/DB I/O.
     // An invalid marker is a fatal error, never a fallback to another profile.
     meliora_core::paths::initialize_preview_paths(&std::env::current_exe()?)?;

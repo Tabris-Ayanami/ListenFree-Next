@@ -26,6 +26,8 @@ use crate::ui::{
 };
 #[cfg(feature = "online_sources")]
 mod account_host;
+#[cfg(all(windows, feature = "online_sources"))]
+mod software_update;
 #[cfg(feature = "online_sources")]
 use super::listenfree_account_cookie::AccountCookieProvider;
 use camino::Utf8PathBuf;
@@ -90,8 +92,6 @@ pub(super) struct OriginalSettings {
     startup_update_failed: bool,
     clear_collections_pending:bool,
     clear_index_pending: bool,
-    update_check_busy: bool,
-    update_check_notice: String,
     duplicate_analysis:Option<Entity<super::duplicate_analysis::DuplicateAnalysis>>,
     #[cfg(feature = "online_sources")]
     account_host: Option<account_host::AccountHost>,
@@ -755,8 +755,6 @@ impl OriginalSettings {
                 startup_update_failed: false,
                 clear_collections_pending:false,
                 clear_index_pending: false,
-                update_check_busy: false,
-                update_check_notice: String::new(),
                 duplicate_analysis:None,
                 #[cfg(feature = "online_sources")]
                 account_host: if category == SettingsCategory::Accounts {account_host::AccountHost::new(cx)} else {None},
@@ -1948,108 +1946,6 @@ impl OriginalSettings {
         .detach();
     }
 
-    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        if self.update_check_busy {
-            return;
-        }
-        let chinese = zh(self.settings.read(cx));
-        #[cfg(not(feature = "online_sources"))]
-        {
-            let msg: String = L(
-                "当前离线构建未启用联网检查，请打开下载页面查看最新版本。",
-                "Network update checks are not enabled in this offline build; open the download page instead.",
-            )
-            .get(chinese)
-            .into();
-            self.update_check_notice = msg.clone();
-            meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(msg.into()));
-            cx.notify();
-        }
-        #[cfg(feature = "online_sources")]
-        {
-            self.update_check_busy = true;
-            self.update_check_notice =
-                L("正在检查 GitHub 最新版本…", "Checking GitHub for updates…")
-                    .get(chinese)
-                    .into();
-            cx.notify();
-
-            use crate::release_check::Outcome as UpdateCheckOutcome;
-            cx.spawn(async move |owner, cx| {
-                let outcome = meliora_core::RUNTIME
-                    .spawn(crate::release_check::check())
-                    .await
-                    .unwrap_or(UpdateCheckOutcome::NetworkError);
-
-                let _ = owner.update(cx, |this, cx| {
-                    this.update_check_busy = false;
-                    let chinese = zh(this.settings.read(cx));
-                    let (msg, is_warning) = match outcome {
-                        UpdateCheckOutcome::Available { tag } => (
-                            if chinese {
-                                format!(
-                                    "发现新版本 {tag}（当前 {}），可点击下方打开下载页面获取。",
-                                    crate::VERSION_STRING
-                                )
-                            } else {
-                                format!(
-                                    "New version {tag} available (current {}); open the download page below.",
-                                    crate::VERSION_STRING
-                                )
-                            },
-                            false,
-                        ),
-                        UpdateCheckOutcome::UpToDate { tag } => (
-                            if chinese {
-                                format!("已是最新（当前 {}，最新 {tag}）。", crate::VERSION_STRING)
-                            } else {
-                                format!("Up to date (current {}, latest {tag}).", crate::VERSION_STRING)
-                            },
-                            false,
-                        ),
-                        UpdateCheckOutcome::AccessRequired => (
-                            L("无法读取私有发布页。请在浏览器登录有权限的 GitHub 账号后打开下载页面，或登录 GitHub CLI 后重试。",
-                              "Private releases require access. Sign in to GitHub in your browser and open the download page, or sign in to GitHub CLI and retry.")
-                                .get(chinese).to_string(),
-                            true,
-                        ),
-                        UpdateCheckOutcome::MissingPackage => (
-                            L("最新发布尚无可用的 Windows x64 安装包，请稍后重试。",
-                              "No Windows x64 installer is available for this release yet. Try again later.")
-                                .get(chinese).to_string(),
-                            true,
-                        ),
-                        UpdateCheckOutcome::HttpError(code) => (
-                            if chinese {
-                                format!("检查更新失败（GitHub 返回 HTTP {code}），请稍后重试。")
-                            } else {
-                                format!("Update check failed (GitHub HTTP {code}); try again later.")
-                            },
-                            true,
-                        ),
-                        UpdateCheckOutcome::NetworkError => (
-                            if chinese {
-                                "检查更新失败：无法连接 GitHub，请检查网络后重试。".into()
-                            } else {
-                                "Update check failed: could not reach GitHub; check your network and retry.".into()
-                            },
-                            true,
-                        ),
-                    };
-                    this.update_check_notice = msg.clone();
-                    let toast = if is_warning {
-                        meliora_core::toasts::Toast::warning(msg.into())
-                    } else {
-                        meliora_core::toasts::Toast::info(msg.into())
-                    };
-                    meliora_core::toasts::emit_toast(toast);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-    }
-
     fn action(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
             #[cfg(feature="online_sources")]
@@ -2148,7 +2044,15 @@ impl OriginalSettings {
             "diagnostics.copy" => cx.defer(|cx| {
                 cx.dispatch_action(&crate::ui::troubleshooting::CopyTroubleshootingInfo)
             }),
-            "updates.checkManually" => self.check_for_updates(cx),
+            "updates.checkManually" => {
+                #[cfg(all(windows, feature = "online_sources"))]
+                software_update::activate(zh(self.settings.read(cx)), window, cx);
+                #[cfg(not(all(windows, feature = "online_sources")))]
+                meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(
+                    L("此构建不支持应用内更新，请使用下方下载页面。",
+                      "Use the download page below for this build.").get(zh(self.settings.read(cx))).into()
+                ));
+            }
             "updates.openReleasePage" => {
                 cx.open_url("https://github.com/Tabris-Ayanami/ListenFree-Next/releases")
             }
@@ -2476,8 +2380,13 @@ impl OriginalSettings {
                 return action_pill(key, L("处理中", "Working").get(chinese), p.is_dark, false)
                     .into_any_element();
             }
-            if key == "updates.checkManually" && self.update_check_busy {
-                return action_pill(key, L("检查中…", "Checking…").get(chinese), p.is_dark, false)
+            #[cfg(all(windows, feature = "online_sources"))]
+            if key == "updates.checkManually" {
+                let (label, enabled) = software_update::status(cx).button(chinese);
+                return action_pill(key, label, p.is_dark, enabled)
+                    .when(enabled, |pill| pill.on_click(cx.listener(move |this, _, window, cx| {
+                        this.action(key, window, cx)
+                    })))
                     .into_any_element();
             }
             let label =
@@ -2868,8 +2777,12 @@ impl Render for OriginalSettings {
                 }else if r.key=="background.chooseWallpaper"{s.interface.background_wallpaper_path.as_ref().map(|p|p.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())
                 }else if r.key=="download.folder" && cfg!(feature="online_sources"){
                     s.download.effective_folder().map(|path|path.to_string_lossy().into_owned().into()).unwrap_or_else(||r.detail.get(chinese).into())
-                }else if r.key=="updates.checkManually" && !self.update_check_notice.is_empty(){
-                    self.update_check_notice.clone().into()
+                }else if r.key=="updates.checkManually" {
+                    #[cfg(all(windows, feature = "online_sources"))]
+                    let notice = software_update::status(cx).detail(chinese);
+                    #[cfg(not(all(windows, feature = "online_sources")))]
+                    let notice: Option<String> = None;
+                    notice.map(Into::into).unwrap_or_else(||r.detail.get(chinese).into())
                 }else{r.detail.get(chinese).into()};
                 card = card.child(self.row(title, detail, control, p, compact));
                 n += 1;
