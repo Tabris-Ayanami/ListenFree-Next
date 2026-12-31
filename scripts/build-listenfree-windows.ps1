@@ -4,6 +4,7 @@
 param(
     [string]$OutputDirectory = '',
     [ValidateSet('release','dev')][string]$Profile = 'release',
+    [switch]$Stable,
     [ValidateRange(1,16)][int]$Jobs = 2,
     [switch]$Offline,
     [switch]$RunTests
@@ -61,8 +62,9 @@ $env:CARGO_TARGET_DIR = $targetDir
 $sha = (& git.exe -C $root rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Unable to identify source checkout.' }
 # Avoid upstream build.rs requiring its own .git directory; use this source revision.
-$env:MELIORA_RELEASE_CHANNEL = 'dev'
-$env:MELIORA_VERSION_ID = $sha.Substring(0, 12)
+if ($Stable -and $Profile -ne 'release') { throw 'Stable packages require the release profile.' }
+$env:MELIORA_RELEASE_CHANNEL = if ($Stable) { 'stable' } else { 'dev' }
+$env:MELIORA_VERSION_ID = if ($Stable) { '' } else { $sha.Substring(0, 12) }
 $common = @("+$toolchain", '--locked', '--no-default-features', '--features', 'online_sources', '--target', $target, '-j', [string]$Jobs)
 if ($Offline) { $common += '--offline' }
 $hostSource = Join-Path $root 'rust/sourcehost'
@@ -151,7 +153,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $source 'vendor/notices/folia') -Destination $notices -Recurse
     Copy-Item -LiteralPath (Join-Path $root 'docs/third-party/account-crypto') -Destination $notices -Recurse
     Copy-Item -LiteralPath (Join-Path $root 'docs/third-party/quick-xml-0.41.0-LICENSE-MIT.md') -Destination $notices
-    [IO.File]::WriteAllText((Join-Path $out 'BUILD.txt'), "Source: $sha`nTarget: $target`nProfile: $Profile`nSHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash)`nSourceHost SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $hostDestination).Hash)`nPlaybackCore SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $coreDestination).Hash)`nPrivate developer build; no redistribution clearance.`n", (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $out 'BUILD.txt'), "Source: $sha`nTarget: $target`nProfile: $Profile`nChannel: $env:MELIORA_RELEASE_CHANNEL`nSHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash)`nSourceHost SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $hostDestination).Hash)`nPlaybackCore SHA256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $coreDestination).Hash)`nPrivate developer build; no redistribution clearance.`n", (New-Object Text.UTF8Encoding($false)))
     Write-Host "Built $destination. No application was launched. See docs/windows-local-acceptance.md."
 } finally {
     [Environment]::SetEnvironmentVariable('LISTENFREE_TEST_SOURCEHOST',$previousTestHost,'Process')

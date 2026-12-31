@@ -1953,7 +1953,7 @@ impl OriginalSettings {
             return;
         }
         let chinese = zh(self.settings.read(cx));
-        #[cfg(not(any(feature = "online", feature = "online_sources")))]
+        #[cfg(not(feature = "online_sources"))]
         {
             let msg: String = L(
                 "当前离线构建未启用联网检查，请打开下载页面查看最新版本。",
@@ -1965,7 +1965,7 @@ impl OriginalSettings {
             meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::info(msg.into()));
             cx.notify();
         }
-        #[cfg(any(feature = "online", feature = "online_sources"))]
+        #[cfg(feature = "online_sources")]
         {
             self.update_check_busy = true;
             self.update_check_notice =
@@ -1974,121 +1974,10 @@ impl OriginalSettings {
                     .into();
             cx.notify();
 
-            enum UpdateCheckOutcome {
-                Available { tag: String },
-                UpToDate { tag: String },
-                NoReleaseWithCommit { short_sha: String },
-                NoRelease,
-                HttpError(u16),
-                NetworkError,
-            }
-
-            fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
-                let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-                let core = trimmed.split(['-', '+', ' ']).next()?;
-                let mut parts = core.split('.');
-                let major = parts.next()?.parse().ok()?;
-                let minor = parts.next()?.parse().ok()?;
-                let patch = parts.next().unwrap_or("0").parse().ok()?;
-                Some((major, minor, patch))
-            }
-
+            use crate::release_check::Outcome as UpdateCheckOutcome;
             cx.spawn(async move |owner, cx| {
                 let outcome = meliora_core::RUNTIME
-                    .spawn(async move {
-                        let Ok(client) = zed_reqwest::Client::builder()
-                            .connect_timeout(std::time::Duration::from_secs(6))
-                            .timeout(std::time::Duration::from_secs(10))
-                            .user_agent(concat!("ListenFree-Next/", env!("CARGO_PKG_VERSION")))
-                            .build()
-                        else {
-                            return UpdateCheckOutcome::NetworkError;
-                        };
-                        let current_ver = parse_semver_triple(env!("CARGO_PKG_VERSION"));
-                        let release_url =
-                            "https://api.github.com/repos/Tabris-Ayanami/ListenFree-Next/releases/latest";
-                        let resp = match client
-                            .get(release_url)
-                            .header("Accept", "application/vnd.github+json")
-                            .send()
-                            .await
-                        {
-                            Ok(resp) => resp,
-                            Err(_) => return UpdateCheckOutcome::NetworkError,
-                        };
-                        if resp.status().is_success() {
-                            let Ok(json) = resp.json::<serde_json::Value>().await else {
-                                return UpdateCheckOutcome::NetworkError;
-                            };
-                            let Some(tag) = json
-                                .get("tag_name")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                            else {
-                                return UpdateCheckOutcome::NoRelease;
-                            };
-                            let is_newer = match (parse_semver_triple(&tag), current_ver) {
-                                (Some(latest), Some(cur)) => latest > cur,
-                                _ => tag.trim_start_matches(['v', 'V']) != env!("CARGO_PKG_VERSION"),
-                            };
-                            return if is_newer {
-                                UpdateCheckOutcome::Available { tag }
-                            } else {
-                                UpdateCheckOutcome::UpToDate { tag }
-                            };
-                        }
-                        if resp.status() != zed_reqwest::StatusCode::NOT_FOUND {
-                            return UpdateCheckOutcome::HttpError(resp.status().as_u16());
-                        }
-                        // No formal Release published yet: try latest tag, then latest commit.
-                        if let Ok(tags_resp) = client
-                            .get("https://api.github.com/repos/Tabris-Ayanami/ListenFree-Next/tags?per_page=1")
-                            .header("Accept", "application/vnd.github+json")
-                            .send()
-                            .await
-                            && tags_resp.status().is_success()
-                            && let Ok(serde_json::Value::Array(arr)) =
-                                tags_resp.json::<serde_json::Value>().await
-                            && let Some(tag) = arr
-                                .first()
-                                .and_then(|v| v.get("name"))
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        {
-                            let is_newer = match (parse_semver_triple(&tag), current_ver) {
-                                (Some(latest), Some(cur)) => latest > cur,
-                                _ => false,
-                            };
-                            return if is_newer {
-                                UpdateCheckOutcome::Available { tag }
-                            } else {
-                                UpdateCheckOutcome::UpToDate { tag }
-                            };
-                        }
-                        if let Ok(commits_resp) = client
-                            .get("https://api.github.com/repos/Tabris-Ayanami/ListenFree-Next/commits?per_page=1")
-                            .header("Accept", "application/vnd.github+json")
-                            .send()
-                            .await
-                            && commits_resp.status().is_success()
-                            && let Ok(serde_json::Value::Array(arr)) =
-                                commits_resp.json::<serde_json::Value>().await
-                            && let Some(sha) = arr
-                                .first()
-                                .and_then(|v| v.get("sha"))
-                                .and_then(serde_json::Value::as_str)
-                                .filter(|s| s.len() >= 7)
-                        {
-                            return UpdateCheckOutcome::NoReleaseWithCommit {
-                                short_sha: sha[..7].to_owned(),
-                            };
-                        }
-                        UpdateCheckOutcome::NoRelease
-                    })
+                    .spawn(crate::release_check::check())
                     .await
                     .unwrap_or(UpdateCheckOutcome::NetworkError);
 
@@ -2118,42 +2007,17 @@ impl OriginalSettings {
                             },
                             false,
                         ),
-                        UpdateCheckOutcome::NoReleaseWithCommit { short_sha } => {
-                            let same_commit = crate::VERSION_STRING.contains(&short_sha);
-                            (
-                                if chinese {
-                                    if same_commit {
-                                        format!(
-                                            "未发布正式 Release；当前已是最新提交 {short_sha}（{}）。",
-                                            crate::VERSION_STRING
-                                        )
-                                    } else {
-                                        format!(
-                                            "未发布正式 Release；当前 {}，仓库最新提交 {short_sha}。",
-                                            crate::VERSION_STRING
-                                        )
-                                    }
-                                } else if same_commit {
-                                    format!(
-                                        "No formal release published; already on latest commit {short_sha} ({}).",
-                                        crate::VERSION_STRING
-                                    )
-                                } else {
-                                    format!(
-                                        "No formal release published; current {}, latest commit {short_sha}.",
-                                        crate::VERSION_STRING
-                                    )
-                                },
-                                false,
-                            )
-                        }
-                        UpdateCheckOutcome::NoRelease => (
-                            if chinese {
-                                format!("仓库暂未发布正式 Release（当前 {}）。", crate::VERSION_STRING)
-                            } else {
-                                format!("No formal release published yet (current {}).", crate::VERSION_STRING)
-                            },
-                            false,
+                        UpdateCheckOutcome::AccessRequired => (
+                            L("无法读取私有发布页。请在浏览器登录有权限的 GitHub 账号后打开下载页面，或登录 GitHub CLI 后重试。",
+                              "Private releases require access. Sign in to GitHub in your browser and open the download page, or sign in to GitHub CLI and retry.")
+                                .get(chinese).to_string(),
+                            true,
+                        ),
+                        UpdateCheckOutcome::MissingPackage => (
+                            L("最新发布尚无可用的 Windows x64 安装包，请稍后重试。",
+                              "No Windows x64 installer is available for this release yet. Try again later.")
+                                .get(chinese).to_string(),
+                            true,
                         ),
                         UpdateCheckOutcome::HttpError(code) => (
                             if chinese {

@@ -1,6 +1,6 @@
 [package]
 name = "meliora"
-version = "0.0.9"
+version = "1.0.0"
 edition = "2024"
 description = "Music Player"
 license = "Apache-2.0"
@@ -84,6 +84,7 @@ raw-window-handle = "0.6"
 # Already used by GPUI; render the owner's original full-color background SVGs.
 resvg = { version = "0.46", default-features = false }
 rustc-hash = "2"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Update artifact integrity (updater.rs)：对下载的裸二进制计算 sha256，与 release 的

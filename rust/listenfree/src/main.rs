@@ -21,6 +21,8 @@ use meliora_core::render_tally::{RenderedView, take_render_tally, tally_render};
 mod controllers;
 mod logging;
 mod power;
+#[cfg(feature = "online_sources")]
+mod release_check;
 mod stats;
 #[cfg(test)]
 mod test_support;

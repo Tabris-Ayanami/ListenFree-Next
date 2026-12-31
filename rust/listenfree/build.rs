@@ -57,7 +57,13 @@ fn main() -> Result<()> {
     if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
         println!("cargo:rerun-if-changed=assets/icon.rc");
         println!("cargo:rerun-if-changed=assets/app.ico");
-        embed_resource::compile("assets/icon.rc", embed_resource::NONE)
+        let version_macros = [
+            concat!("LF_MAJOR=", env!("CARGO_PKG_VERSION_MAJOR")),
+            concat!("LF_MINOR=", env!("CARGO_PKG_VERSION_MINOR")),
+            concat!("LF_PATCH=", env!("CARGO_PKG_VERSION_PATCH")),
+            concat!("LF_VERSION=\"", env!("CARGO_PKG_VERSION"), "\""),
+        ];
+        embed_resource::compile("assets/icon.rc", &version_macros)
             .manifest_required()
             .context("failed to compile assets/icon.rc")?;
     }

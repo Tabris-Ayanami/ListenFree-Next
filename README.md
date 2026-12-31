@@ -2,6 +2,14 @@
 
 **Rust + GPUI + Meliora，Windows x64**。本地开发主线 `codex/local-next`；`main` 稳定、`dot/native-dev` 冻结。正式源码维护工作区为 [rust/listenfree](rust/listenfree/README.md)，固定上游 Meliora v0.0.9；不再叠加 UI patch。最终视觉、控件顺序和交互以 ListenFree 为准，Apple Music 仅供材质和动效参考。
 
+## Windows 安装与升级
+
+从[私有发布页](https://github.com/Tabris-Ayanami/ListenFree-Next/releases/latest)下载 `ListenFree-Next-v1.0.0-windows-x64-setup.exe` 及 `SHA256SUMS.txt`，用 `Get-FileHash -Algorithm SHA256` 核对安装包。安装包未签名，仅供本仓库内的个人使用，未取得对外再分发许可。
+
+安装程序仅安装到当前用户。升级前请退出主程序及后台播放核心，再将安装包安装到同一目录。原有便携用户可以选择包含 `ListenFreeNext.portable` 的原程序目录。程序继续使用同目录的 `ListenFreeNextPreview-data`，卸载也保留该目录。不要把安装程序指向个人音乐目录。
+
+在设置中选择「检查软件更新」。Windows 版可使用默认安装位置的 [GitHub CLI](https://cli.github.com/manual/gh_api) 和已有的登录状态读取本仓库最新稳定版，不在应用里保存令牌。未登录时可选择「打开下载页面」，在浏览器用有权访问的账号登录。GitHub 对[未授权的私有资源可能返回 404](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)。更新需手动运行完整安装包，保持主程序、独立核心和音源宿主同步。
+
 ## 本地播放器构建
 
 Windows x64 Developer PowerShell（MSVC C++、Windows SDK、CMake、Rustup、Git）：
@@ -12,7 +20,14 @@ rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-m
 ./scripts/build-listenfree-windows.ps1 -Profile release -Jobs 2
 ```
 
-已缓存依赖时可用 `-Offline`；开发编译可用 `-Profile dev`；`-RunTests` 添加测试。构建成功后在全新目录生成 ListenFreeNext.exe 与便携标记，不自动启动扫描、接入私人资料或分发。查看 [Windows 本机验收](docs/windows-local-acceptance.md) 与 [上游来源、许可证及归属](rust/listenfree/UPSTREAM.md)。实际 MSVC 首次构建、Windows 声卡输出与交互需独立验收。当前不发布安装包。
+已缓存依赖时可用 `-Offline`。开发编译可用 `-Profile dev`。加 `-RunTests` 运行测试。构建成功后在全新目录生成主程序、两个辅助程序与便携标记。查看 [Windows 本机验收](docs/windows-local-acceptance.md)、[性能复测](docs/windows-residency.md) 与 [上游来源、许可证及归属](rust/listenfree/UPSTREAM.md)。
+
+为同一提交打包时使用 PowerShell 7、Python 3.11+ 和 Inno Setup 6。输出路径必须尚不存在。打包会核验版本与哈希，收集依赖声明和 FDK 源码，并使用已固定哈希的 Inno Setup 简体中文语言文件。仅上传生成的安装程序与校验文件。
+
+```powershell
+./scripts/build-listenfree-windows.ps1 -Stable -RunTests -Profile release -Jobs 8 -OutputDirectory artifacts/v1-bundle
+./scripts/package-listenfree-windows.ps1 -Bundle artifacts/v1-bundle -OutputDirectory artifacts/v1-installer
+```
 
 ## 当前重点
 
