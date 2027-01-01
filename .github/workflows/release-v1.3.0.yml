@@ -1,0 +1,100 @@
+name: Windows release v1.3.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-v1.3.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: listenfree-release-v1.3.0
+  cancel-in-progress: false
+jobs:
+  build-and-release:
+    if: github.repository == 'Tabris-Ayanami/ListenFree-Next' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      RELEASE_COMMIT: 16ef8dcb9a51643bdebaf2e09c5f5deb086e8fe0
+      RELEASE_TAG: v1.3.0
+    steps:
+      - name: Check out approved source only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 16ef8dcb9a51643bdebaf2e09c5f5deb086e8fe0
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust target installation failed' }
+      - name: Build Windows x64 MSVC stable binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne $env:RELEASE_COMMIT) { throw 'Unexpected source revision' }
+          ./scripts/build-listenfree-windows.ps1 -Stable -Profile release -Jobs 3 -OutputDirectory artifacts/v1-bundle
+      - name: Test alert and dropdown components
+        shell: pwsh
+        working-directory: rust/listenfree
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($filter in @('components::alert','components::dropdown')) {
+            cargo +1.100.1-x86_64-pc-windows-msvc test --release --locked --features online_sources --target x86_64-pc-windows-msvc -p meliora-ui-core --lib $filter -j 2
+            if ($LASTEXITCODE) { throw "Test failed: $filter" }
+          }
+      - name: Package approved stable binaries with original Inno installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path -LiteralPath $compiler)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+          if (!(Test-Path -LiteralPath $compiler)) { throw 'Inno Setup missing' }
+          ./scripts/package-listenfree-windows.ps1 -Bundle artifacts/v1-bundle -OutputDirectory artifacts/v1-installer -Compiler $compiler
+          $setup = Get-Item -LiteralPath artifacts/v1-installer/ListenFree-Next-v1.3.0-windows-x64-setup.exe
+          $digest = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
+          if ((Get-Content artifacts/v1-installer/SHA256SUMS.txt -Raw).Trim() -ne "$digest  $($setup.Name)") { throw 'Checksum mismatch' }
+          Write-Host "Verified installer: $($setup.Name), $($setup.Length) bytes, SHA-256 $digest"
+      - name: Publish only the verified v1.3.0 assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-Item -LiteralPath artifacts/v1-installer/ListenFree-Next-v1.3.0-windows-x64-setup.exe
+          $checksum = Get-Item -LiteralPath artifacts/v1-installer/SHA256SUMS.txt
+          $notes = Join-Path $env:RUNNER_TEMP 'listenfree-v1.3.0-notes.md'
+          @'
+          ## 界面与交互
+          - 统一提示、确认、错误、更新及 Toast 的液态玻璃视觉。
+          - 弹窗主按钮固定蓝色、危险按钮固定红色，独立于封面取色；保留颜色选择器。
+          - 下拉框围绕选中项上下展开，支持滚动与同步箭头菱形变形；加粗选中勾。
+          - 优化音源管理、歌单、歌曲信息及音效面板；移除遗留固定紫色，保留封面取色。
+          - 包含此前的洛雪音源兼容、音源更新提示与播放失败响应修复。
+          
+          ## 升级
+          v1.2.0 用户可在设置中检查软件更新，下载并校验安装包后在原目录升级重启。保留原有数据目录。安装程序未做 Authenticode 签名，也可下载 SHA256SUMS.txt 手动检查。
+          
+          Windows x64 MSVC 正式构建；实机视觉、音频和应用内更新体验仍待验收。
+          '@ | Set-Content -LiteralPath $notes -Encoding utf8
+          gh release create $env:RELEASE_TAG $setup.FullName $checksum.FullName --target $env:RELEASE_COMMIT --draft --title 'ListenFree Next v1.3.0 · 液态玻璃弹窗与音源修复' --notes-file $notes
+          if ($LASTEXITCODE) { throw 'Draft upload failed; no stable update was published' }
+          $release = gh api "repos/$env:GH_REPO/releases/tags/$env:RELEASE_TAG" | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$release.draft -or $release.target_commitish -ne $env:RELEASE_COMMIT) { throw 'Unexpected draft' }
+          if (@($release.assets).Count -ne 2) { throw 'Unexpected assets' }
+          foreach ($local in @($setup,$checksum)) {
+            $remote = @($release.assets | Where-Object name -eq $local.Name)
+            $sha = (Get-FileHash -Algorithm SHA256 $local.FullName).Hash.ToLowerInvariant()
+            if ($remote.Count -ne 1 -or $remote[0].state -ne 'uploaded' -or $remote[0].size -ne $local.Length -or $remote[0].digest -ne "sha256:$sha") { throw "Remote digest mismatch: $($local.Name)" }
+          }
+          gh release edit $env:RELEASE_TAG --draft=false --latest
+          if ($LASTEXITCODE) { throw 'Publishing verified draft failed' }
