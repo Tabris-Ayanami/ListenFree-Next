@@ -1619,6 +1619,17 @@ impl AudioEngine {
     /// A manual request only waits for an in-flight preparation. Once its
     /// exact decoder has returned, format/PCM compatibility can be decided
     /// immediately instead of delaying a known ordinary switch.
+    #[cfg(feature = "online_sources")]
+    pub(super) fn has_prepared_access(&self, path: &Path, access: &meliora_core::media::http_source::MediaAccess) -> bool {
+        self.prepared.as_ref().is_some_and(|p| p.path == path && &p.access == access)
+    }
+
+    #[cfg(feature = "online_sources")]
+    pub(super) fn install_foreground_prepared(&mut self, prepared: PreparedMedia) {
+        self.drop_prepared();
+        self.prepared = Some(prepared);
+    }
+
     pub(crate) fn prepared_for_manual(&self,path:&Path)->bool {
         self.prepared.as_ref().is_some_and(|p|p.path==path)
     }

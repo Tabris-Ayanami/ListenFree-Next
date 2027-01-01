@@ -30,6 +30,16 @@ const MAX_REPLY: usize = 512 * 1024;
 const MAX_EVENTS: usize = 512;
 const MAX_PENDING: usize = 16;
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+// LX sources often start their asynchronous version check immediately after
+// inited. Keep that *probe's* child alive for one bounded background tail;
+// the successful probe returns before that maintenance work finishes.
+const PROBE_UPDATE_TIMEOUT: Duration = Duration::from_secs(6);
+// A fresh resolver child may need asynchronous startup state prepared by
+// its own script after inited. Give its initial HTTP callbacks a short
+// head start, but never wait for arbitrary maintenance timers or for every
+// background request to reach its (longer) individual deadline.
+const RESOLVER_STARTUP_WAIT: Duration = Duration::from_secs(2);
+const MAX_STARTUP_PENDING: usize = MAX_PENDING / 2;
 static HOST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 static LAST_INIT_FAILED_MESSAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -537,6 +547,7 @@ pub struct Session {
     deadline: Instant,
     jobs: JoinSet<(String, Value)>,
     live: HashMap<String, AbortHandle>,
+    live_http: HashSet<String>,
     events: usize,
     seen: HashSet<String>,
     update_received: bool,
@@ -655,6 +666,9 @@ impl Session {
             }
             let broker =
                 std::sync::Arc::new(ApprovedHttpsBroker::from_grant(approved.grant().clone())?);
+            let probe_updates = event.is_none()
+                && crate::source_store::update_prompt_enabled(store, selection.digest())
+                    .unwrap_or(false);
             let result = Self::run_session_inner(
                 &exe,
                 broker.clone(),
@@ -662,6 +676,7 @@ impl Session {
                 event,
                 exact_quality,
                 quality_chain,
+                probe_updates,
             )
             .await?;
             if !approved.grant().is_current() {
@@ -682,7 +697,8 @@ impl Session {
         event: Option<Value>,
         exact_quality: bool,
     ) -> Result<Value> {
-        Self::run_session_inner(exe, broker, script, event, exact_quality, None).await
+        let probe_updates = event.is_none();
+        Self::run_session_inner(exe, broker, script, event, exact_quality, None, probe_updates).await
     }
 
     async fn run_session_inner(
@@ -692,6 +708,7 @@ impl Session {
         event: Option<Value>,
         exact_quality: bool,
         quality_chain: Option<&[&str]>,
+        probe_updates: bool,
     ) -> Result<Value> {
         if !exe.is_absolute() || script.len() > 1024 * 1024 {
             return Err(HostError::Limit);
@@ -704,7 +721,7 @@ impl Session {
             .map(|(_, action)| action);
         broker.check_authorization()?;
         let deadline = Instant::now() + TOTAL_TIMEOUT;
-        let _permit = timeout_at(deadline, HOST_SLOTS.acquire())
+        let permit = timeout_at(deadline, HOST_SLOTS.acquire())
             .await
             .map_err(|_| HostError::Timeout)?
             .map_err(|_| HostError::Launch)?;
@@ -753,6 +770,7 @@ impl Session {
             deadline,
             jobs: JoinSet::new(),
             live: HashMap::new(),
+            live_http: HashSet::new(),
             events: 0,
             seen: HashSet::new(),
             update_received: false,
@@ -768,9 +786,23 @@ impl Session {
         }
         s.broker.check_authorization()?;
         s.send(json!({"type":"load","script":script})).await?;
-        let initialized = s.drive(true, None).await?;
+        let initialized = s.drive(true, None, probe_updates || event.is_some()).await?;
         s.broker.check_authorization()?;
+        if probe_updates && event.is_none() && !s.update_received && !s.live.is_empty() {
+            // Publish the initialized declarations immediately. The same
+            // authenticated child and slot, not a second unchecked process,
+            // can finish its startup HTTP/timer callbacks in the background.
+            // A nonresponding version server must not make a valid source
+            // appear disconnected or delay the next song.
+            tokio::spawn(async move {
+                let _permit = permit;
+                s.finish_probe_updates().await;
+            });
+            return Ok(initialized);
+        }
+        let _permit = permit;
         let result = if let Some(event) = event {
+            s.prepare_resolver_startup().await?;
             if action == Some("musicUrl")
                 && let Some(chain) = quality_chain
             {
@@ -784,7 +816,7 @@ impl Session {
                     s.broker.check_authorization()?;
                     s.send(json!({"type":"call","id":call_id,"event":attempt}))
                         .await?;
-                    match s.drive(false, Some(&call_id)).await {
+                    match s.drive(false, Some(&call_id), false).await {
                         Ok(value) => {
                             s.broker.check_authorization()?;
                             match value
@@ -819,7 +851,7 @@ impl Session {
                 s.broker.check_authorization()?;
                 s.send(json!({"type":"call","id":"resolve-1","event":event}))
                     .await?;
-                let result = s.drive(false, Some("resolve-1")).await?;
+                let result = s.drive(false, Some("resolve-1"), false).await?;
                 s.broker.check_authorization()?;
                 match action {
                     Some("musicUrl" | "pic") => s
@@ -833,21 +865,93 @@ impl Session {
         } else {
             initialized
         };
-        s.jobs.abort_all();
-        s.live.clear();
-        s.send(json!({"type":"shutdown"})).await?;
-        let status = timeout_at(s.deadline, s._child.wait())
+        s.shutdown().await?;
+        s.broker.check_authorization()?;
+        Ok(result)
+    }
+
+    async fn shutdown(&mut self) -> Result<()> {
+        self.jobs.abort_all();
+        self.live.clear();
+        self.live_http.clear();
+        self.send(json!({"type":"shutdown"})).await?;
+        let status = timeout_at(self.deadline, self._child.wait())
             .await
             .map_err(|_| HostError::Timeout)?
             .map_err(|_| HostError::Protocol)?;
         if !status.success() {
             return Err(HostError::Protocol);
         }
-        s.broker.check_authorization()?;
-        Ok(result)
+        Ok(())
     }
 
-    async fn drive(&mut self, initializing: bool, expected_call_id: Option<&str>) -> Result<Value> {
+    async fn finish_probe_updates(&mut self) {
+        // All work is still subject to the original whole-session deadline,
+        // event/pending-job limits, and the grant check at every boundary.
+        // Expiry or an error here is best effort, not a new init failure.
+        let original_deadline = self.deadline;
+        self.deadline = original_deadline.min(Instant::now() + PROBE_UPDATE_TIMEOUT);
+        while !self.live.is_empty() && !self.update_received {
+            if !matches!(self.reply_to_next_job_before(self.deadline).await, Ok(true))
+                || self.drive(false, None, true).await.is_err()
+            {
+                break;
+            }
+        }
+        // Allow a short clean shutdown even when the update tail consumed
+        // its budget, without extending the original session deadline.
+        self.deadline = original_deadline.min(Instant::now() + Duration::from_secs(1));
+        let _ = self.shutdown().await;
+    }
+
+    async fn prepare_resolver_startup(&mut self) -> Result<()> {
+        let wait_deadline = self.deadline.min(Instant::now() + RESOLVER_STARTUP_WAIT);
+        while !self.live_http.is_empty() {
+            if !self.reply_to_next_job_before(wait_deadline).await? {
+                break;
+            }
+            // Consume the entire callback turn to idle, including any
+            // chained requests. A soft wait expiry never interrupts an IPC
+            // frame; the usual hard session deadline still applies there.
+            self.drive(false, None, true).await?;
+            if Instant::now() >= wait_deadline {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn reply_to_next_job_before(&mut self, wait_deadline: Instant) -> Result<bool> {
+        // Await a real HTTP/timer completion, ignoring canceled jobs.
+        // false means no reply was sent before this *wait* deadline;
+        // the caller can safely start a media call without desyncing IPC.
+        loop {
+            if self.live.is_empty() || Instant::now() >= wait_deadline {
+                return Ok(false);
+            }
+            let done = match timeout_at(wait_deadline, self.jobs.join_next()).await {
+                Ok(Some(done)) => done,
+                Ok(None) => return Err(HostError::Rejected),
+                Err(_) => return Ok(false),
+            };
+            if let Ok((id, response)) = done
+                && self.live.remove(&id).is_some()
+            {
+                self.live_http.remove(&id);
+                self.broker.check_authorization()?;
+                self.send(response).await?;
+                return Ok(true);
+            }
+        }
+    }
+
+    async fn drive(
+        &mut self,
+        initializing: bool,
+        expected_call_id: Option<&str>,
+        allow_startup_tail: bool,
+    ) -> Result<Value> {
+        let startup_turn = !initializing && expected_call_id.is_none();
         let mut terminal: Option<Result<Value>> = None;
         loop {
             let packet = self.next().await?;
@@ -856,19 +960,15 @@ impl Session {
                     if let Some(result) = terminal.take() {
                         return result;
                     }
-                    // At idle the child awaits a parent response. Await a
-                    // real HTTP/timer completion, ignoring cancelled jobs.
-                    loop {
-                        let done = timeout_at(self.deadline, self.jobs.join_next())
-                            .await
-                            .map_err(|_| HostError::Timeout)?
-                            .ok_or(HostError::Rejected)?;
-                        if let Ok((id, response)) = done {
-                            if self.live.remove(&id).is_some() {
-                                self.send(response).await?;
-                                break;
-                            }
-                        }
+                    if startup_turn {
+                        return Ok(Value::Null);
+                    }
+                    // At idle the child awaits a parent response.
+                    if self.live.is_empty() {
+                        return Err(HostError::Rejected);
+                    }
+                    if !self.reply_to_next_job_before(self.deadline).await? {
+                        return Err(HostError::Timeout);
                     }
                 }
                 Some("initialized") if initializing && terminal.is_none() => {
@@ -896,6 +996,7 @@ impl Session {
                     // frame so the caller can issue a fallback quality on the same child.
                     self.jobs.abort_all();
                     self.live.clear();
+                    self.live_http.clear();
                     terminal = Some(Err(HostError::Rejected));
                 }
                 Some("error" | "fatal") => return Err(HostError::Rejected),
@@ -916,14 +1017,22 @@ impl Session {
                 Some("http_cancel" | "timer_cancel") => {
                     let id = packet["id"].as_str().ok_or(HostError::Protocol)?;
                     if let Some(job) = self.live.remove(id) {
+                        self.live_http.remove(id);
                         job.abort();
                     }
                 }
                 Some("http_request" | "timer_set") => {
-                    // Many real LX sources fire a background update-check request or
-                    // timer in the same turn right after `lx.send('inited', ...)`.
-                    // Never execute post-terminal requests, and do not fail init for them.
-                    if terminal.is_some() {
+                    // Only the initialization tail may start new work
+                    // after a terminal event. Media result/error still
+                    // cuts off any subsequent unrelated requests.
+                    if terminal.is_some() && !(initializing && allow_startup_tail) {
+                        continue;
+                    }
+                    let optional_startup = startup_turn || (initializing && terminal.is_some());
+                    // Preserve room for actual resolver work; a host that
+                    // starts many optional jobs after inited cannot consume
+                    // all the per-session pending slots or reject a valid init.
+                    if optional_startup && self.live.len() >= MAX_STARTUP_PENDING {
                         continue;
                     }
                     if self.live.len() >= MAX_PENDING {
@@ -940,6 +1049,9 @@ impl Session {
                         .to_owned();
                     if !self.seen.insert(id.clone()) {
                         return Err(HostError::Protocol);
+                    }
+                    if packet["type"] == "http_request" {
+                        self.live_http.insert(id.clone());
                     }
                     let job_id = id.clone();
                     let broker = self.broker.clone();
@@ -1086,6 +1198,144 @@ mod tests {
         let notice = pending_update_notice(&store).unwrap().unwrap();
         assert_eq!(notice.log, "Upgrade required");
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    // A selected source may return inited before fetching a version document.
+    // This broker simulates network completion, but its authorization and
+    // mailbox output use the production broker and real selection generation.
+    struct StartupBroker {
+        authorized: super::super::lx_https::ApprovedHttpsBroker,
+        release_version: tokio::sync::Notify,
+        requested_version: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl SourceHostTransport for StartupBroker {
+        fn check_authorization(&self) -> Result<()> {
+            self.authorized.check_authorization()
+        }
+        fn validate_result_url(&self, url: &str) -> Result<()> {
+            self.authorized.validate_result_url(url)
+        }
+        fn update_alert(&self, alert: crate::source_store::SourceUpdateAlert) {
+            self.authorized.update_alert(alert);
+        }
+        async fn request(&self, packet: Value) -> Result<Value> {
+            self.check_authorization()?;
+            let url = packet["url"].as_str().ok_or(HostError::Protocol)?;
+            self.validate_result_url(url)?;
+            match url {
+                "https://example.com/offline" => Err(HostError::Rejected),
+                "https://example.com/version" => {
+                    self.requested_version.notify_one();
+                    self.release_version.notified().await;
+                    self.check_authorization()?;
+                    Ok(json!({"response":{"statusCode":200},
+                        "body":{"log":"Synthetic newer version","url":"https://example.com/release"}}))
+                }
+                "https://example.com/state" => {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    self.check_authorization()?;
+                    Ok(json!({"response":{"statusCode":200},"body":{"ready":true}}))
+                }
+                "https://example.com/maintenance" => std::future::pending().await,
+                _ => Err(HostError::NetworkPolicy),
+            }
+        }
+    }
+
+    fn startup_broker(grant: crate::source_store::SourceGrant) -> std::sync::Arc<StartupBroker> {
+        std::sync::Arc::new(StartupBroker {
+            authorized: super::super::lx_https::ApprovedHttpsBroker::from_grant(grant).unwrap(),
+            release_version: tokio::sync::Notify::new(),
+            requested_version: tokio::sync::Notify::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn probe_returns_declarations_before_async_update_and_delivers_notice() {
+        use crate::source_store::{ApprovedSource, PendingSource, acknowledge_update_notice,
+            current_selection, pending_update_notice, select_source};
+        let exe = std::fs::canonicalize(std::env::var_os("LISTENFREE_TEST_SOURCEHOST")
+            .expect("build the pinned child first")).unwrap();
+        let temp = meliora_test_support::TestDir::new("lf-async-update");
+        let fixture = temp.path().join("synthetic.js");
+        let store = temp.path().join("store");
+        let script = r#"/* @name Synthetic */
+            lx.on('request',()=>{throw Error('probe must never request a track')});
+            lx.send('inited',{sources:{wy:{type:'music',actions:['lyric'],qualitys:[]}}});
+            const get = url => new Promise((resolve,reject) =>
+                lx.request(url,(error,response,body) => error ? reject(error) : resolve(body)));
+            Promise.any([get('https://example.com/offline'),get('https://example.com/version')])
+                .then(body => setTimeout(() => lx.send('updateAlert',{
+                    log:body.log,updateUrl:body.url}),10));
+            setInterval(()=>{},60000);"#;
+        std::fs::write(&fixture, script).unwrap();
+        let digest = PendingSource::inspect(&fixture).unwrap().import(&store).unwrap().digest;
+        select_source(&store, &digest).unwrap();
+        let token = current_selection(&store).unwrap().unwrap();
+        let approved = ApprovedSource::capture_for_selection(&store, &token).unwrap();
+        let broker = startup_broker(approved.grant().clone());
+        // The version response is deliberately withheld until AFTER probe
+        // returns, so successful initialization cannot be conditional on it.
+        let initialized = Session::run_session(&exe, broker.clone(), approved.script(), None, false)
+            .await.unwrap();
+        assert_eq!(parse_declarations(&initialized).unwrap()[0].platform, "wy");
+        assert!(pending_update_notice(&store).unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(2), broker.requested_version.notified())
+            .await.unwrap();
+        broker.release_version.notify_one();
+        let notice = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(notice) = pending_update_notice(&store).unwrap() { break notice; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(notice.log, "Synthetic newer version");
+        assert_eq!(notice.url.as_deref(), Some("https://example.com/release"));
+        assert_eq!(acknowledge_update_notice(&store, &notice.id, true).unwrap(),
+            Some("https://example.com/release".into()));
+        assert!(pending_update_notice(&store).unwrap().is_none());
+
+        // Reconnecting a disabled source must not run an optional update tail.
+        crate::source_store::set_update_prompt(&store, &digest, false).unwrap();
+        let disabled = startup_broker(approved.grant().clone());
+        Session::run_session_inner(&exe, disabled.clone(), approved.script(), None, false, None, false)
+            .await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), disabled.requested_version.notified())
+            .await.is_err());
+        assert!(pending_update_notice(&store).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fresh_resolver_services_startup_http_without_waiting_on_maintenance() {
+        use crate::source_store::{ApprovedSource, PendingSource, current_selection, select_source};
+        let exe = std::fs::canonicalize(std::env::var_os("LISTENFREE_TEST_SOURCEHOST")
+            .expect("build the pinned child first")).unwrap();
+        let temp = meliora_test_support::TestDir::new("lf-resolver-startup");
+        let fixture = temp.path().join("synthetic.js");
+        let store = temp.path().join("store");
+        let script = r#"let ready=false;
+            lx.on('request',()=> {
+                if(!ready) throw Error('startup HTTP state missing');
+                return {lyric:'Synthetic text'};
+            });
+            lx.send('inited',{sources:{wy:{type:'music',actions:['lyric'],qualitys:[]}}});
+            lx.request('https://example.com/state',(error,response,body)=>{
+                if(!error && body.ready) ready=true;
+            });
+            lx.request('https://example.com/maintenance',()=>{});
+            setInterval(()=>{},60000);"#;
+        std::fs::write(&fixture, script).unwrap();
+        let digest = PendingSource::inspect(&fixture).unwrap().import(&store).unwrap().digest;
+        select_source(&store, &digest).unwrap();
+        let token = current_selection(&store).unwrap().unwrap();
+        let approved = ApprovedSource::capture_for_selection(&store, &token).unwrap();
+        let broker = startup_broker(approved.grant().clone());
+        let event = json!({"action":"lyric","source":"wy","info":{"type":"lyric","musicInfo":{"id":"synthetic"}}});
+        // Maintenance never responds. The resolver must still get its
+        // required startup state and finish within the existing host deadline.
+        assert_eq!(Session::run_trusted_fixture(&exe, broker, approved.script(), event)
+            .await.unwrap(), json!({"lyric":"Synthetic text"}));
     }
 
     #[tokio::test]

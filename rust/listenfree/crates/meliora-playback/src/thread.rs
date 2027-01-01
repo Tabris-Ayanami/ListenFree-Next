@@ -1,5 +1,7 @@
 pub(crate) mod audio_engine;
 mod device_controller;
+#[cfg(feature = "online_sources")]
+mod foreground_open;
 mod media_controller;
 mod smart_transition;
 mod prepared_head;
@@ -64,6 +66,29 @@ const DEVICE_BACKOFF_POLL_INTERVAL_MS: u64 = 100;
 /// 只由 `build_refresh_hook` 消费（online_sources 门控）。
 #[cfg(feature = "online_sources")]
 const STREAM_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24);
+
+/// Cancel the in-flight provider/child future as soon as an online selection
+/// is superseded. The ordinary timeout remains unchanged; a committed
+/// decoder retains its refresh closure without a cancelled flag.
+#[cfg(feature = "online_sources")]
+async fn refresh_with_cancel<F: std::future::Future>(
+    future: F,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<F::Output, ()> {
+    use std::sync::atomic::Ordering;
+    let bounded = tokio::time::timeout(STREAM_REFRESH_TIMEOUT, future);
+    let Some(cancel) = cancel else { return bounded.await.map_err(|_| ()); };
+    if cancel.load(Ordering::Acquire) { return Err(()); }
+    tokio::select! {
+        biased;
+        _ = async {
+            while !cancel.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => Err(()),
+        result = bounded => result.map_err(|_| ()),
+    }
+}
 
 /// 无进展周期之后的休眠：从 2 ms 指数增长到 50 ms，让持续错误不至于占死一个核。
 fn no_progress_backoff(cycles: u32) -> std::time::Duration {
@@ -192,6 +217,10 @@ pub struct PlaybackThread {
     last_timestamp: u64,
     last_mixing: bool,
     manual_mix:Option<PendingManualMix>,
+    #[cfg(feature = "online_sources")]
+    pending_online_open: Option<foreground_open::PendingOnlineOpen>,
+    #[cfg(feature = "online_sources")]
+    online_open_workers: Arc<std::sync::atomic::AtomicUsize>,
     /// 已经发给 UI 与元数据广播服务的最近时间戳。
     last_broadcast_timestamp: u64,
     /// 位置更新是否应当按满频率发出。
@@ -432,6 +461,10 @@ impl PlaybackThread {
                     last_timestamp: u64::MAX,
                     last_mixing: false,
                     manual_mix:None,
+                    #[cfg(feature = "online_sources")]
+                    pending_online_open: None,
+                    #[cfg(feature = "online_sources")]
+                    online_open_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     last_broadcast_timestamp: u64::MAX,
                     position_broadcast_active: true,
                     core_history,
@@ -506,6 +539,8 @@ impl PlaybackThread {
             self.check_source_authorization();
         }
         self.command_intake();
+        #[cfg(feature = "online_sources")]
+        self.service_online_open();
         self.service_error_skip(Instant::now());
 
         // 先把设备的延后工作收尾（例如异步暂停淡出），但不因此阻塞命令收取。
@@ -577,6 +612,11 @@ impl PlaybackThread {
     /// 仍沿用旧的 10 ms 节奏。唤醒它的命令会暂存给下一次 `command_intake`——
     /// 挂起发生在一轮 pass 的末尾，所以该命令在下一轮就被处理，零额外延迟。
     fn idle_wait(&mut self) {
+        #[cfg(feature = "online_sources")]
+        if self.pending_online_open.is_some() {
+            sleep(Duration::from_millis(10));
+            return;
+        }
         if self.engine.has_deferred_work() {
             sleep(std::time::Duration::from_millis(10));
             return;
@@ -909,11 +949,24 @@ impl PlaybackThread {
 
     /// 取当前播放状态。
     fn state(&self) -> PlaybackState {
+        // Playing is the user's transport intent while a selection is opening.
+        // The engine remains Idle, and no PCM/position progress is fabricated.
+        #[cfg(feature = "online_sources")]
+        if self.pending_online_open.is_some() { return PlaybackState::Playing; }
         self.engine.state().into()
     }
 
     /// 暂停播放。
     pub fn pause(&mut self) {
+        #[cfg(feature = "online_sources")]
+        if self.pending_online_open.is_some() {
+            // There is no decoder to pause yet. Cancel and keep the logical
+            // selection so Play can retry it, never resume a stale worker.
+            let selected = self.queue.current_path();
+            self.stop();
+            self.restored_online_path = selected;
+            return;
+        }
         self.cancel_manual_mix();
         if self.endless.waiting_next {
             self.invalidate_endless();
@@ -982,19 +1035,129 @@ impl PlaybackThread {
     /// 打开曲目用于播放；失败只记日志而不向上抛：即便这首打不开，
     /// 正在进行的那次队列操作也必须走完。
     fn open_or_log(&mut self, path: &Path) {
-        if let Err(err) = self.open(path) {
-            error!(
-                path = %meliora_core::media::redact_media_path(&path.to_string_lossy()),
-                ?err,
-                "Unable to open file: {err}"
-            );
-            self.fail_open_error(&err);
+        self.open_or_log_resampled(path, false);
+    }
+
+    /// Queue navigation must not await a remote resolver on the command pump.
+    /// Reuse genuinely ready gapless media; otherwise open opaque authorized
+    /// online selections asynchronously, leaving local media behavior intact.
+    #[cfg(feature = "online_sources")]
+    fn defer_online_open(&mut self, path: &Path) -> bool {
+        self.pending_online_open.take();
+        if !meliora_core::online_sources::is_reserved_queue_path(path) {
+            return false;
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let Some(hook) = self.build_current_refresh_hook_with_cancel(false, Some(cancel.clone())) else {
+            self.fail_open_error(&PlaybackStartError::MediaError("media access denied".into()));
+            return true;
+        };
+        if self.engine.has_prepared_access(path, &hook.access) {
+            return false;
+        }
+        let Some(uid) = self.current_queue_uid() else {
+            self.fail_open_error(&PlaybackStartError::MediaError("media access denied".into()));
+            return true;
+        };
+        self.start_online_open_with_cancel(uid, path, hook, cancel);
+        true
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn current_queue_uid(&self) -> Option<u64> {
+        self.queue.core_queue_snapshot().get(self.queue.current_position()?).map(|item| item.uid())
+    }
+
+    #[cfg(all(test, feature = "listenfree_source_smoke"))]
+    fn start_online_open(&mut self, uid: u64, path: &Path, hook: OnlineRefresh) {
+        self.start_online_open_with_cancel(uid, path, hook, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn start_online_open_with_cancel(&mut self, uid: u64, path: &Path, hook: OnlineRefresh, cancel: Arc<std::sync::atomic::AtomicBool>) {
+        self.cancel_manual_mix();
+        self.pending_online_open.take();
+        self.engine.stop();
+        self.engine.drop_prepared();
+        self.restored_online_path = None;
+        self.initial_online_open = false;
+        self.last_track_gain = None;
+        self.last_album_gain = None;
+        self.last_track_peak = None;
+        self.last_album_peak = None;
+        self.duration_ms = None;
+        self.last_timestamp = u64::MAX;
+        self.last_broadcast_timestamp = u64::MAX;
+        match foreground_open::PendingOnlineOpen::spawn(uid, path.to_path_buf(), hook, cancel, &self.online_open_workers) {
+            Ok(pending) => {
+                self.pending_online_open = Some(pending);
+                self.send_event(PlaybackEvent::SongChanged(path.to_path_buf()));
+                self.send_event(PlaybackEvent::DurationChanged(0));
+                self.send_event(PlaybackEvent::PositionChanged(0));
+                self.send_event(PlaybackEvent::StateChanged(PlaybackState::Playing));
+                self.queue.set_session_playing(true);
+            }
+            Err(err) => self.fail_open_error(&err),
         }
     }
 
-    /// 跨越一次可能复用重采样器的切换时调用 [`Self::open_or_log`]
-    /// （无缝切歌前进）。
+    #[cfg(feature = "online_sources")]
+    fn service_online_open(&mut self) {
+        let Some(pending) = self.pending_online_open.as_ref() else { return; };
+        if self.current_queue_uid() != Some(pending.uid)
+            || self.queue.current_path().as_ref() != Some(&pending.path)
+        {
+            self.stop();
+            return;
+        }
+        if !pending.access.can_resolve_queue_marker() {
+            self.fail_open_error(&PlaybackStartError::MediaError("media access denied".into()));
+            return;
+        }
+        let Some(result) = pending.poll() else { return; };
+        let mut pending = self.pending_online_open.take().expect("checked pending open");
+        match result {
+            Ok(prepared) => {
+                // Recheck authority and identity at the last point before
+                // the original attach fast path can take ownership.
+                if !self.build_current_refresh_hook_with_notification(false)
+                    .is_some_and(|hook| hook.access == prepared.access)
+                    || !prepared.access.validate_path(&prepared.transport_path)
+                {
+                    self.fail_open_error(&PlaybackStartError::MediaError("media access denied".into()));
+                    return;
+                }
+                self.engine.install_foreground_prepared(prepared);
+                if let Err(err) = self.open_with_resampler_announced(&pending.path, false, true) {
+                    self.fail_open_error(&err);
+                    return;
+                }
+                pending.keep_refresh_alive();
+                if let Some(seek) = pending.seek {
+                    self.seek(seek);
+                } else if let (Some((pos, saved)), Some(duration)) = (pending.restore_offset, self.duration_ms) {
+                    if pos > 0 && pos < duration && duration.abs_diff(saved) <= 1000 {
+                        self.seek(pos as f64 / 1000.0);
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(?err, "foreground online open failed");
+                let denied = matches!(&err, PlaybackStartError::MediaError(msg) if msg == "media access denied");
+                let reason = if denied { "音源授权已失效" } else { "当前歌曲无法解析或打开，请检查网络或切换音源" };
+                let title = self.queue.current_display().and_then(|display| display.0);
+                let message = title.filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("《{}》：{reason}", s.trim()))
+                    .unwrap_or_else(|| reason.to_owned());
+                meliora_core::toasts::emit_toast(meliora_core::toasts::Toast::warning(message.into()));
+                self.fail_open_error(&err);
+            }
+        }
+    }
+
     fn open_or_log_resampled(&mut self, path: &Path, preserve_resampler: bool) {
+        #[cfg(feature = "online_sources")]
+        if self.defer_online_open(path) { return; }
         if let Err(err) = self.open_with_resampler(path, preserve_resampler) {
             error!(
                 path = %meliora_core::media::redact_media_path(&path.to_string_lossy()),
@@ -1047,6 +1210,16 @@ impl PlaybackThread {
     /// 过期的签名 URL 于是在填充线程自愈，而不是拖到触发致命跳过。
     #[cfg(feature = "online_sources")]
     fn build_current_refresh_hook(&self) -> Option<OnlineRefresh> {
+        self.build_current_refresh_hook_with_notification(true)
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn build_current_refresh_hook_with_notification(&self, notify: bool) -> Option<OnlineRefresh> {
+        self.build_current_refresh_hook_with_cancel(notify, None)
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn build_current_refresh_hook_with_cancel(&self, notify: bool, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) -> Option<OnlineRefresh> {
         let path = self.queue.current_path()?;
         let identity = self.queue.current_online_identity().or_else(|| {
             if !meliora_core::media::is_http_path(&path) {
@@ -1060,7 +1233,7 @@ impl PlaybackThread {
             .unwrap_or((None, None, None, None));
         let access=meliora_core::online_sources::media_access(&identity);
         Some(OnlineRefresh {
-            retry:self.build_refresh_hook(identity,display,access.clone(),true),
+            retry:self.build_refresh_hook_with_cancel(identity,display,access.clone(),notify,cancel),
             access,
         })
     }
@@ -1089,6 +1262,18 @@ impl PlaybackThread {
         access:meliora_core::media::http_source::MediaAccess,
         notify_on_failure: bool,
     ) -> meliora_core::media::http_source::MediaUrlRefresh {
+        self.build_refresh_hook_with_cancel(identity, display, access, notify_on_failure, None)
+    }
+
+    #[cfg(feature = "online_sources")]
+    fn build_refresh_hook_with_cancel(
+        &self,
+        identity: meliora_core::online_sources::OnlineIdentity,
+        display: meliora_core::online_sources::OnlineDisplay,
+        access: meliora_core::media::http_source::MediaAccess,
+        notify_on_failure: bool,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> meliora_core::media::http_source::MediaUrlRefresh {
         // `as_str` 返回 `&'static str`，因此音质快照能直接随闭包带走，不必借用 `self`。
         #[cfg(feature = "kugou")]
         let kugou_quality = self.playback_settings.online_quality.as_str();
@@ -1099,13 +1284,10 @@ impl PlaybackThread {
         Arc::new(move || {
             let is_retry = attempted.swap(true, std::sync::atomic::Ordering::AcqRel);
             if let meliora_core::online_sources::OnlineIdentity::AuthorizedRadio(track) = &identity {
-                let resolved = meliora_core::RUNTIME.block_on(async {
-                    tokio::time::timeout(
-                        STREAM_REFRESH_TIMEOUT,
-                        track.resolve_stream_url(is_retry),
-                    )
-                    .await
-                });
+                let resolved = meliora_core::RUNTIME.block_on(
+                    refresh_with_cancel(track.resolve_stream_url(is_retry), cancel.as_deref())
+                );
+                if cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) { return None; }
                 let timed_out = resolved.is_err();
                 let mut err_msg = None;
                 let fresh = match resolved {
@@ -1151,10 +1333,10 @@ impl PlaybackThread {
                 else {
                     return None;
                 };
-                let resolved = meliora_core::RUNTIME.block_on(async {
-                    tokio::time::timeout(STREAM_REFRESH_TIMEOUT, broker.resolve(quality.into()))
-                        .await
-                });
+                let resolved = meliora_core::RUNTIME.block_on(
+                    refresh_with_cancel(broker.resolve(quality.into()), cancel.as_deref())
+                );
+                if cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) { return None; }
                 let timed_out = resolved.is_err();
                 let fresh = resolved.ok().flatten();
                 if fresh.is_none() {
@@ -1173,9 +1355,10 @@ impl PlaybackThread {
                 }
                 let item = track.catalog_from_display(&display);
                 let store = meliora_core::source_store::profile_store();
-                let resolved = meliora_core::RUNTIME.block_on(async {
-                    tokio::time::timeout(STREAM_REFRESH_TIMEOUT, track.resolve(&store, &item)).await
-                });
+                let resolved = meliora_core::RUNTIME.block_on(
+                    refresh_with_cancel(track.resolve(&store, &item), cancel.as_deref())
+                );
+                if cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) { return None; }
                 let timed_out = resolved.is_err();
                 let mut err_kind = None;
                 let fresh = match resolved {
@@ -1235,13 +1418,10 @@ impl PlaybackThread {
                 kugou_quality,
                 display: display.clone(),
             };
-            let refreshed = meliora_core::RUNTIME.block_on(async {
-                tokio::time::timeout(
-                    STREAM_REFRESH_TIMEOUT,
-                    meliora_core::online_sources::refresh_online_url(&identity, &ctx),
-                )
-                .await
-            });
+            let refreshed = meliora_core::RUNTIME.block_on(
+                refresh_with_cancel(meliora_core::online_sources::refresh_online_url(&identity, &ctx), cancel.as_deref())
+            );
+            if cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) { return None; }
             // 归因旗标必须在 `.ok()` 消费前取：Result::ok 按值吃掉 self，之后再
             // is_err() 即 borrow-after-move——f9f4b2e6fc 提交时漏了这一步，
             // E0382，kugou 面自该提交起编译不过（R24 测试轮与 exe 都落在它之前
@@ -1321,6 +1501,15 @@ impl PlaybackThread {
         path: &Path,
         preserve_resampler: bool,
     ) -> Result<(), PlaybackStartError> {
+        self.open_with_resampler_announced(path, preserve_resampler, false)
+    }
+
+    fn open_with_resampler_announced(
+        &mut self,
+        path: &Path,
+        preserve_resampler: bool,
+        already_announced: bool,
+    ) -> Result<(), PlaybackStartError> {
         #[cfg(feature = "online_sources")]
         {
             self.restored_online_path = None;
@@ -1397,7 +1586,9 @@ impl PlaybackThread {
         self.engine
             .set_looping(self.queue.repeat_state() == RepeatState::RepeatingOne);
 
-        self.send_event(PlaybackEvent::SongChanged(open_path));
+        if !already_announced {
+            self.send_event(PlaybackEvent::SongChanged(open_path));
+        }
 
         #[cfg(feature = "online_sources")]
         let duration = {
@@ -2141,6 +2332,11 @@ impl PlaybackThread {
 
     /// 跳转到指定时间戳（单位：秒）。
     fn seek(&mut self, timestamp: f64) {
+        #[cfg(feature = "online_sources")]
+        if let Some(pending) = &mut self.pending_online_open {
+            if timestamp.is_finite() && timestamp >= 0.0 { pending.seek = Some(timestamp); }
+            return;
+        }
         self.cancel_manual_mix();
         if self.endless.waiting_next {
             self.invalidate_endless();
@@ -2168,6 +2364,12 @@ impl PlaybackThread {
             self.restored_online_path = Some(path.clone());
             self.send_event(PlaybackEvent::SongChanged(path));
             self.send_event(PlaybackEvent::DurationChanged(0));
+            self.send_event(PlaybackEvent::QueuePositionChanged(index));
+            return;
+        }
+        #[cfg(feature = "online_sources")]
+        if autoplay && self.defer_online_open(&path) {
+            if let Some(pending) = &mut self.pending_online_open { pending.restore_offset = offset; }
             self.send_event(PlaybackEvent::QueuePositionChanged(index));
             return;
         }
@@ -2385,6 +2587,7 @@ impl PlaybackThread {
     fn stop(&mut self) {
         #[cfg(feature = "online_sources")]
         {
+            self.pending_online_open.take();
             self.restored_online_path = None;
         }
         self.cancel_manual_mix();
@@ -2625,6 +2828,7 @@ impl PlaybackThread {
         let shuffle_history_changed = self.playback_settings.clear_shuffle_history != settings.clear_shuffle_history;
         #[cfg(feature = "online_sources")]
         if self.playback_settings.lx_streaming_quality != settings.lx_streaming_quality {
+            if self.pending_online_open.is_some() { self.stop(); }
             self.engine.invalidate_source_preparations_for_quality();
         }
         if settings.consume && !self.playback_settings.consume { self.engine.cancel_smart_plan(); }
@@ -2874,6 +3078,10 @@ mod tests {
             last_timestamp: u64::MAX,
             last_mixing: false,
             manual_mix:None,
+            #[cfg(feature = "online_sources")]
+            pending_online_open: None,
+            #[cfg(feature = "online_sources")]
+            online_open_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             last_broadcast_timestamp: u64::MAX,
             position_broadcast_active: true,
             core_history: None,
@@ -3416,6 +3624,261 @@ mod tests {
         thread.queue.jump(1);
         let err = thread.open_with_resampler(&path, false).unwrap_err();
         assert!(err.to_string().contains("media access denied"), "{err}");
+    }
+
+
+    #[cfg(feature = "online_sources")]
+    #[test]
+    fn cancelled_foreground_refresh_drops_waiting_future() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        struct DropMark(Arc<AtomicBool>);
+        impl Drop for DropMark {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let mark = DropMark(stopped.clone());
+        let signal = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            signal.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        let result = meliora_core::RUNTIME.block_on(refresh_with_cancel(async move {
+            let _mark = mark;
+            std::future::pending::<()>().await;
+        }, Some(&cancel)));
+        worker.join().unwrap();
+        assert!(result.is_err());
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(feature = "listenfree_source_smoke")]
+    #[test]
+    fn foreground_online_open_does_not_block_pause_or_local_jump() {
+        use meliora_core::media::http_source::MediaAccess;
+        use std::sync::{Condvar, Mutex, atomic::Ordering};
+        let _lock = engine_lock();
+        configure_dummy_device(44_100, "S16", 2);
+        register_test_media_providers();
+        let (_dir, mut items) = wav_dir_items("lf-pending-online", 1);
+        let local = items[0].get_path().clone();
+        let marker = PathBuf::from("https://listenfree.invalid/lx-v1/diagnostic");
+        items.insert(0, QueueItemData::new(marker.clone(), None, None));
+        let (mut thread, mut events) = thread_with_queue(items);
+        let (tx, rx) = unbounded_channel();
+        thread.commands_rx = rx;
+        thread.engine.initialize().unwrap();
+        thread.playback_settings.default_mode = Some(PlaybackMode::LoopAll);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        // A resolver that is still waiting when user sends commands. The
+        // fixture's result is not fetched after cancellation.
+        let begin = |thread: &mut PlaybackThread| {
+            assert!(matches!(thread.queue.jump(0), JumpResult::Jumped { .. }));
+            let uid = thread.current_queue_uid().unwrap();
+            let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+            let gate = gate.clone();
+            thread.start_online_open(uid, &marker, OnlineRefresh {
+                access: MediaAccess::Fixture { origin: "http://127.0.0.1:1".into() },
+                retry: Arc::new(move || {
+                    let _ = started_tx.try_send(());
+                    let (lock, cv) = &*gate;
+                    let _guard = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(5), |ready| !*ready).unwrap();
+                    Some(PathBuf::from("http://127.0.0.1:1/fresh.flac"))
+                }),
+            });
+            started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        };
+        begin(&mut thread);
+        assert_eq!(thread.state(), PlaybackState::Playing);
+        assert_eq!(thread.engine.state(), EngineState::Idle);
+
+        let (req, reply) = crate::core_control::CoreRequest::new(None, None, Some(PlaybackCommand::TogglePlayPause));
+        tx.send(PlaybackCommand::CoreRequest(req)).unwrap();
+        let started = Instant::now();
+        thread.command_intake();
+        assert!(started.elapsed() < Duration::from_secs(1), "pause waited for resolver");
+        let paused = reply.recv_timeout(Duration::from_millis(250)).unwrap();
+        assert!(paused.accepted);
+        assert_eq!(paused.playback_state, PlaybackState::Stopped);
+        assert!(thread.pending_online_open.is_none());
+
+        begin(&mut thread);
+        let (req, reply) = crate::core_control::CoreRequest::new(None, None, Some(PlaybackCommand::Jump(1)));
+        tx.send(PlaybackCommand::CoreRequest(req)).unwrap();
+        let started = Instant::now();
+        thread.command_intake();
+        assert!(started.elapsed() < Duration::from_secs(1), "local jump waited for resolver");
+        let switched = reply.recv_timeout(Duration::from_millis(250)).unwrap();
+        assert!(switched.accepted);
+        assert_eq!(switched.current_path.as_ref(), Some(&local));
+        assert!(thread.pending_online_open.is_none());
+        assert_eq!(thread.state(), PlaybackState::Playing);
+
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while thread.online_open_workers.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while events.try_recv().is_ok() {}
+        thread.service_online_open();
+        assert_eq!(thread.engine.current_path(), Some(local.as_path()));
+        assert!(events.try_recv().is_err(), "late resolver must not publish stale events");
+    }
+
+    #[cfg(feature = "listenfree_source_smoke")]
+    #[test]
+    fn foreground_resolution_failure_uses_existing_skip_and_stop_policy() {
+        use meliora_core::media::http_source::MediaAccess;
+        let _lock = engine_lock();
+        configure_dummy_device(44_100, "S16", 2);
+        register_test_media_providers();
+        let (_dir, mut items) = wav_dir_items("lf-pending-failure", 1);
+        let local = items[0].get_path().clone();
+        let marker = PathBuf::from("https://listenfree.invalid/lx-v1/diagnostic");
+        items.insert(0, QueueItemData::new(marker.clone(), None, None));
+        let (mut thread, mut events) = thread_with_queue(items);
+        thread.engine.initialize().unwrap();
+        thread.playback_settings.default_mode = Some(PlaybackMode::LoopAll);
+        thread.playback_settings.skip_on_error = true;
+        assert!(matches!(thread.queue.jump(0), JumpResult::Jumped { .. }));
+        thread.start_online_open(thread.current_queue_uid().unwrap(), &marker, OnlineRefresh {
+            access: MediaAccess::Fixture { origin: "http://127.0.0.1:1".into() },
+            retry: Arc::new(|| None),
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while thread.pending_online_open.is_some() {
+            thread.service_online_open();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(thread.state(), PlaybackState::Stopped);
+        assert_eq!(thread.consecutive_failures, 1);
+        let skip_at = thread.error_skip_at.expect("eligible failure schedules a skip");
+        thread.service_error_skip(skip_at);
+        assert_eq!(thread.engine.current_path(), Some(local.as_path()));
+        assert_eq!(thread.state(), PlaybackState::Playing);
+
+        // Without skip, report the failed selection rather than loading forever.
+        thread.playback_settings.skip_on_error = false;
+        assert!(matches!(thread.queue.jump(0), JumpResult::Jumped { .. }));
+        thread.start_online_open(thread.current_queue_uid().unwrap(), &marker, OnlineRefresh {
+            access: MediaAccess::Fixture { origin: "http://127.0.0.1:1".into() },
+            retry: Arc::new(|| None),
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while thread.pending_online_open.is_some() {
+            thread.service_online_open();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(thread.state(), PlaybackState::Stopped);
+        assert!(thread.error_skip_at.is_none());
+        assert!(std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, PlaybackEvent::PlaybackFailed { device: false, .. })));
+    }
+
+
+    #[cfg(feature = "listenfree_source_smoke")]
+    #[test]
+    fn foreground_online_open_resolves_real_fixture_and_attaches_once() {
+        use meliora_core::online_sources::lx_fixture;
+        use std::{
+            io::{Read, Write}, net::TcpListener,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let Some(exe) = std::env::var_os("LISTENFREE_TEST_SOURCEHOST") else {
+            eprintln!("fixture SourceHost not supplied; run with LISTENFREE_TEST_SOURCEHOST");
+            return;
+        };
+        let _lock = engine_lock();
+        configure_dummy_device(44_100, "S16", 2);
+        register_test_media_providers();
+        let (dir, _) = wav_dir_items("lf-foreground-success", 1);
+        let wave = dir.join("test.wav");
+        write_wav_i16(&wave, 44_100, 2, &vec![123i16; 44_100 * 4]);
+        let bytes = std::fs::read(wave).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        lx_fixture::install_fixture(PathBuf::from(exe), &origin).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let resolve_count = Arc::new(AtomicUsize::new(0));
+        let count = resolve_count.clone();
+        let answer = serde_json::json!({"url": format!("{origin}/fresh.flac")}).to_string();
+        let server = std::thread::spawn(move || {
+            while !stop_worker.load(Ordering::Acquire) {
+                let (mut conn, _) = match listener.accept() {
+                    Ok(c) => c,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2)); continue;
+                    }
+                    Err(e) => panic!("fixture accept: {e}"),
+                };
+                conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                conn.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = Vec::new();
+                while request.len() < 8192 && !request.ends_with(b"\r\n\r\n") {
+                    let mut b = [0];
+                    if conn.read_exact(&mut b).is_err() { break; }
+                    request.push(b[0]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                if request.starts_with("GET /resolve ") {
+                    count.fetch_add(1, Ordering::AcqRel);
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", answer.len(), answer);
+                } else if request.starts_with("GET /fresh.flac ") {
+                    let offset = request.lines().find_map(|l| {
+                        let l = l.to_ascii_lowercase();
+                        l.strip_prefix("range: bytes=")?.split('-').next()?.parse::<usize>().ok()
+                    }).unwrap_or(0);
+                    if offset < bytes.len() {
+                        let _ = write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", offset, bytes.len()-1, bytes.len(), bytes.len()-offset);
+                        let _ = conn.write_all(&bytes[offset..]);
+                    }
+                }
+            }
+        });
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop { fn drop(&mut self) { self.0.store(true, Ordering::Release); } }
+        let stop_on_drop = StopOnDrop(stop);
+        let marker = PathBuf::from("https://listenfree.invalid/lx-v1/foreground-fixture");
+        let item = QueueItemData::new(marker.clone(), None, None)
+            .with_online_identity(lx_fixture::fixture_identity());
+        let (mut thread, mut events) = thread_with_queue(vec![item]);
+        let (tx, rx) = unbounded_channel();
+        thread.commands_rx = rx;
+        thread.engine.initialize().unwrap();
+        let (req, reply) = crate::core_control::CoreRequest::new(None, None, Some(PlaybackCommand::Jump(0)));
+        tx.send(PlaybackCommand::CoreRequest(req)).unwrap();
+        thread.command_intake();
+        let response = reply.recv_timeout(Duration::from_millis(250)).unwrap();
+        assert!(response.accepted);
+        assert_eq!(response.current_path.as_ref(), Some(&marker));
+        assert!(thread.pending_online_open.is_some());
+        assert_eq!(thread.engine.state(), EngineState::Idle);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while thread.pending_online_open.is_some() {
+            thread.service_online_open();
+            assert!(Instant::now() < deadline, "foreground fixture did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(thread.engine.state(), EngineState::Playing);
+        assert_eq!(thread.engine.current_path(), Some(marker.as_path()));
+        assert_eq!(resolve_count.load(Ordering::Acquire), 1, "attach must not resolve again");
+        assert_eq!(thread.duration_ms, Some(2000));
+        assert_eq!(std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, PlaybackEvent::SongChanged(_))).count(), 1);
+        assert_eq!(thread.queue.current_path(), Some(marker));
+        thread.stop();
+        drop(stop_on_drop);
+        server.join().unwrap();
     }
 
     /// 收取事件流里首个 SongChanged 与首个 QueuePositionChanged 的到达序号。

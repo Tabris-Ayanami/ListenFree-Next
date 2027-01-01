@@ -14,14 +14,23 @@ impl PreparedHead{
  /// overlap: wrapper replays all successfully decoded samples. A decoder
  /// discontinuity or fatal packet error instead rewinds before fallback.
  pub fn collect(stream:&mut dyn MediaStream,overlap_ms:u64,cancel:&AtomicBool)->Result<Option<Self>,PlaybackStartError>{
-    let rate=match stream.sample_rate(){Ok(r)if r>0=>r,_=>return Ok(None)};let spec=match stream.channels(){Ok(v)=>v,_=>return Ok(None)};let channels=spec.count()as usize;if channels==0||channels>2{return Ok(None);}
+    Self::collect_inner(stream, overlap_ms, cancel, false)
+ }
+ /// A failed initial decoder packet is a real foreground-open failure, not a
+ /// smart-overlap rejection. Never re-run the stalled decoder on the pump.
+ #[cfg(feature="online_sources")]
+ pub fn collect_for_open(stream:&mut dyn MediaStream,overlap_ms:u64,cancel:&AtomicBool)->Result<Option<Self>,PlaybackStartError>{
+    Self::collect_inner(stream, overlap_ms, cancel, true)
+ }
+ fn collect_inner(stream:&mut dyn MediaStream,overlap_ms:u64,cancel:&AtomicBool,strict:bool)->Result<Option<Self>,PlaybackStartError>{
+    let rate=match stream.sample_rate(){Ok(r)if r>0=>r,_=>return Ok(None)};let spec=match stream.channels(){Ok(v)=>v,_=>return Ok(None)};let channels=spec.count()as usize;if channels==0||(!strict&&channels>2){return Ok(None);}
     let target=(u64::from(rate)*overlap_ms/1000)as usize;let chunk=stream.frame_duration().ok().and_then(|f|usize::try_from(f).ok()).unwrap_or(DEFAULT_BUFFER_FRAMES).max(DEFAULT_BUFFER_FRAMES);if target<2||chunk>MAX_PACKET_FRAMES||(target.saturating_add(chunk)).saturating_mul(channels).saturating_mul(8)>MAX_HEAD_BYTES{return Ok(None);}
     let (mut producer,mut consumer)=ChannelBuffers::new(channels,chunk).split();let mut head=Self{planes:(0..channels).map(|_|Vec::with_capacity(target+chunk)).collect(),rate,spec,frames:0,eligible:false,start_ms:0,chunk};let deadline=Instant::now()+PREDECODE_BUDGET;
     while head.frames<target{if cancel.load(Ordering::Relaxed)||Instant::now()>=deadline{break;}
-        let packet=stream.decode_into(&mut producer);let valid=match packet{Ok(DecodeResult::Eof)=>break,Ok(DecodeResult::Decoded{frames,rate:r})=>{
+        let packet=stream.decode_into(&mut producer);if strict&&matches!(&packet,Err(PlaybackReadError::DecodeFatal(_)|PlaybackReadError::InvalidState|PlaybackReadError::NeverStarted)){return Err(PlaybackStartError::MediaError("online media failed initial PCM decoding".into()));}let valid=match packet{Ok(DecodeResult::Eof)=>break,Err(PlaybackReadError::Eof) if strict=>break,Ok(DecodeResult::Decoded{frames,rate:r})=>{
             if r!=rate||frames==0||consumer.try_read_to_staging(frames)!=frames{false}else if let Ok(pos)=stream.position_ms(){let expected=head.start_ms as f64+head.frames as f64*1000./rate as f64;if head.frames==0{head.start_ms=pos;}if (head.frames==0&&pos>50)||(head.frames>0&&(pos as f64-expected).abs()>100.)||consumer.staging().iter().flatten().any(|x|!x.is_finite()){false}else{for(i,p)in consumer.staging().iter().enumerate(){head.planes[i].extend_from_slice(p);}head.frames+=frames;true}}else{false}
         },Err(_)=>false};if !valid{stream.seek(0.).map_err(|_|PlaybackStartError::MediaError("prepared track could not be restored after a failed prefill".into()))?;return Ok(None);}}
-    if head.frames==0{stream.seek(0.).map_err(|_|PlaybackStartError::MediaError("empty prefill could not restore decoder".into()))?;return Ok(None);}head.eligible=head.frames>=target&&!cancel.load(Ordering::Relaxed);Ok(Some(head))
+    if head.frames==0{if strict{return Err(PlaybackStartError::MediaError("online media produced no initial PCM".into()));}stream.seek(0.).map_err(|_|PlaybackStartError::MediaError("empty prefill could not restore decoder".into()))?;return Ok(None);}head.eligible=head.frames>=target&&!cancel.load(Ordering::Relaxed);Ok(Some(head))
  }
 }
 

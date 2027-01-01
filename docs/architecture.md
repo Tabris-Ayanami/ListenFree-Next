@@ -10,6 +10,12 @@ Windows 大幅静态封面可在图集上传后释放解码像素，以同版本
 
 真实 GPU 浮岛/详情/歌词动态视觉与核心业务是并列 P0（参见 [长期开发计划](development-plan.md)）；需要在同一实际产品渲染层集成底图区域采样、GPU 模糊和法线折射/全分辨率清晰前景，不以静态模拟视为交付。所有原产品和性能要求保留，见 [产品](product.md) 与 [验收](validation.md)。以下内容存档供行为、指标或测试方法参考，旧技术路线与候选实验不再执行。
 
+## 洛雪自定义音源兼容基准
+
+音源管理与脚本协议优先对照 [LX Music Desktop v2.12.8 源码 bb3b3ef](https://github.com/lyswhut/lx-music-desktop/tree/bb3b3eff0b247b9ebe2ecc1d4e642d9420e7dcd9)，重点是 `src/main/modules/userApi/renderer/preload.js`（`lx.on/send/request`、初始化、回调、声明和更新事件）、`rendererEvent/rendererEvent.ts`（请求 ID、取消、20 秒请求上限、更新开关）及 `src/renderer/core/useApp/useInitUserApi.ts`（源变更后旧结果失效、更新弹窗须由用户点击才打开网页）。以真实协议和事件顺序为准，不按某个私有脚本硬编码。洛雪原版会保持选定源的运行上下文；本项目继续使用受限 QuickJS 子进程，保留明确的来源授权、安全隔离、结果 URL 校验和资源上限，不复制 Electron 或取消安全边界。
+
+本轮修复：初始化成功后允许有界异步更新检查（返回声明后后台最多 6 秒）；新 resolver 保留初始 HTTP 回调并最多等待 2 秒，未完成维护工作与请求并行，仍受原会话上限约束；在线起播解析及媒体探测在后台执行，暂停、切歌、撤销授权等使旧请求失效，取消初始解析不会阻塞播放命令。现阶段不是完整的常驻状态型脚本宿主，后续应以选中源的 generation 为生命周期实现可复用受限会话、请求级取消和单源重连；先验证真实协议兼容，不降低隔离或授权要求。
+
 ---
 
 # 架构候选与兼容契约
