@@ -1,0 +1,121 @@
+name: Windows release v1.4.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-v1.4.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: listenfree-release-v1.4.0
+  cancel-in-progress: false
+jobs:
+  build-and-release:
+    if: github.repository == 'Tabris-Ayanami/ListenFree-Next' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      RELEASE_COMMIT: 6de8e618b6a40e8356aa8b36bfc7f827ec551f7d
+      RELEASE_TAG: v1.4.0
+    steps:
+      - name: Check out exact approved v1.4 source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 6de8e618b6a40e8356aa8b36bfc7f827ec551f7d
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust target installation failed' }
+      - name: Build Windows x64 MSVC stable binaries and native HLSL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne $env:RELEASE_COMMIT) { throw 'Unexpected source' }
+          python.exe scripts/test-continuous-corner-geometry.py
+          if ($LASTEXITCODE) { throw 'Corner geometry test failed' }
+          ./scripts/build-listenfree-windows.ps1 -Stable -Profile release -Jobs 3 -OutputDirectory artifacts/v1-bundle
+      - name: Test update transport, lyrics, immersive and shared cover
+        shell: pwsh
+        working-directory: rust/listenfree
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($filter in @('release_check::','ui::lyrics::','vinyl_disc::tests','header_visibility_tests')) {
+            cargo +1.100.1-x86_64-pc-windows-msvc test --release --locked --no-default-features --features online_sources --target x86_64-pc-windows-msvc --bin meliora $filter -j 2
+            if ($LASTEXITCODE) { throw "Product regression failed: $filter" }
+          }
+          foreach ($filter in @('moving_cover_handoff','components::menu::context_icon_tests')) {
+            cargo +1.100.1-x86_64-pc-windows-msvc test --release --locked --features online_sources --target x86_64-pc-windows-msvc -p meliora-ui-core --lib $filter -j 2
+            if ($LASTEXITCODE) { throw "UI regression failed: $filter" }
+          }
+      - name: Package stable binaries using Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path -LiteralPath $compiler)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+          if (!(Test-Path -LiteralPath $compiler)) { throw 'Inno Setup missing' }
+          ./scripts/package-listenfree-windows.ps1 -Bundle artifacts/v1-bundle -OutputDirectory artifacts/v1-installer -Compiler $compiler
+          $setup = Get-Item -LiteralPath artifacts/v1-installer/ListenFree-Next-v1.4.0-windows-x64-setup.exe
+          $digest = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
+          if ((Get-Content artifacts/v1-installer/SHA256SUMS.txt -Raw).Trim() -ne "$digest  $($setup.Name)") { throw 'Checksum mismatch' }
+          Write-Host "Verified installer: $($setup.Name), $($setup.Length) bytes, SHA-256 $digest"
+      - name: Upload draft and publish only verified installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-Item -LiteralPath artifacts/v1-installer/ListenFree-Next-v1.4.0-windows-x64-setup.exe
+          $checksum = Get-Item -LiteralPath artifacts/v1-installer/SHA256SUMS.txt
+          $refs = @(git ls-remote "https://github.com/$env:GH_REPO.git" "refs/tags/$env:RELEASE_TAG" "refs/tags/$env:RELEASE_TAG^{}")
+          if ($LASTEXITCODE -or $refs.Count) { throw 'Tag already exists or reference check failed' }
+          $latest = gh api "repos/$env:GH_REPO/releases/latest" --jq .tag_name
+          if ($LASTEXITCODE -or $latest.Trim() -ne 'v1.3.0') { throw 'Unexpected latest version; refusing to overwrite' }
+          $releases = @(gh api "repos/$env:GH_REPO/releases?per_page=100" | ConvertFrom-Json)
+          if ($LASTEXITCODE -or @($releases | Where-Object tag_name -eq $env:RELEASE_TAG).Count) { throw 'Release already exists; do not create another draft' }
+          $notes = Join-Path $env:RUNNER_TEMP 'listenfree-v1.4.0-notes.md'
+          @'
+          ## 视觉与交互
+          - 普通界面圆角统一采用 GPU 连续曲率轮廓，图片、描边、玻璃与阴影共用几何；保留真圆与胶囊，普通 Windows 主窗口加入四角遮罩。
+          - 首页、搜索、歌曲、专辑等右键菜单统一图标和深浅灰悬停。沉浸页右上窗口控制独立唤出，下载管理删除图标统一为垃圾桶。
+          - 修复唱片详情切换封面的交接，并统一动态封面匹配、同轴旋转与暂停恢复。
+          - 修复普通 LRC/逐字歌词近时间重复、译文附着，以及间奏三点独立聚焦。
+          
+          ## 软件更新
+          - GitHub Release 直链下载，使用系统代理与正常 VPN 路由，失败时自动断连续接、显示实时速度和预计剩余时间。
+          - 现有 v1.3.0 用户可检查软件更新、下载校验后原目录升级并重启；数据目录保留。v1.4.0 的新下载逻辑会在后续更新时生效。
+          - 安装包未做 Authenticode 签名，SHA256SUMS.txt 可用于手动核对。
+          
+          Windows x64 MSVC/HLSL 正式构建。实际 Windows DWM 外轮廓、动态封面和 VPN 更新仍需本机体验验收。
+          '@ | Set-Content -LiteralPath $notes -Encoding utf8
+          gh release create $env:RELEASE_TAG $setup.FullName $checksum.FullName --target $env:RELEASE_COMMIT --draft --title 'ListenFree Next v1.4.0 · 连续曲率圆角、唱片与歌词修复' --notes-file $notes
+          if ($LASTEXITCODE) { throw 'Draft upload failed; stable version not published' }
+          # The tag endpoint does not expose unpublished drafts. Find the exact
+          # draft by list and verify/download metadata by immutable release ID.
+          $matches = @(gh api "repos/$env:GH_REPO/releases?per_page=100" | ConvertFrom-Json | Where-Object { $_.tag_name -eq $env:RELEASE_TAG })
+          if ($LASTEXITCODE -or $matches.Count -ne 1 -or !$matches[0].draft -or $matches[0].prerelease -or $matches[0].target_commitish -ne $env:RELEASE_COMMIT) { throw 'Unexpected draft' }
+          $releaseId = $matches[0].id
+          $release = gh api "repos/$env:GH_REPO/releases/$releaseId" | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$release.draft -or @($release.assets).Count -ne 2) { throw 'Unexpected draft assets' }
+          foreach ($local in @($setup,$checksum)) {
+            $remote = @($release.assets | Where-Object name -eq $local.Name)
+            $sha = (Get-FileHash -Algorithm SHA256 $local.FullName).Hash.ToLowerInvariant()
+            if ($remote.Count -ne 1 -or $remote[0].state -ne 'uploaded' -or $remote[0].size -ne $local.Length -or $remote[0].digest -ne "sha256:$sha") { throw "Remote digest mismatch: $($local.Name)" }
+          }
+          $published = gh api --method PATCH "repos/$env:GH_REPO/releases/$releaseId" -F draft=false -f make_latest=true | ConvertFrom-Json
+          if ($LASTEXITCODE -or $published.draft -or $published.prerelease -or $published.tag_name -ne $env:RELEASE_TAG) { throw 'Publishing verified draft failed' }
+          $tagSha = gh api "repos/$env:GH_REPO/git/ref/tags/$env:RELEASE_TAG" --jq .object.sha
+          if ($LASTEXITCODE -or $tagSha.Trim() -ne $env:RELEASE_COMMIT) { throw 'Published tag points to wrong source' }
+          $latest = gh api "repos/$env:GH_REPO/releases/latest" --jq .tag_name
+          if ($LASTEXITCODE -or $latest.Trim() -ne $env:RELEASE_TAG) { throw 'Latest version verification failed' }
