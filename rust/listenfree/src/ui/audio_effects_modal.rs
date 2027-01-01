@@ -15,6 +15,7 @@
 //! on close so `EqualizerView::on_release` decrements `spectrum_viewers` back
 //! to zero and flushes any pending debounced edits.
 
+use meliora_ui_core::components::alert;
 use std::{f32::consts::PI, time::Duration};
 
 use cntp_i18n::tr;
@@ -1538,7 +1539,7 @@ impl Render for AudioEffectsModal {
             self.focus_handle.focus(window, cx);
         }
 
-        let theme = meliora_ui_core::canvas_background::accent_theme(cx).clone();
+        let theme = alert::dialog_theme(cx);
         let bg = theme.background_primary;
         let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
         let zh = {
@@ -1585,7 +1586,7 @@ impl Render for AudioEffectsModal {
         }
         .into();
 
-        let tab_switcher = segmented_control("audio-effects-tab")
+        let tab_switcher = segmented_control("audio-effects-tab").dialog_palette()
             .fit_content()
             .option(EffectsTab::Equalizer, if zh { "均衡器" } else { "Equalizer" })
             .option(
@@ -1661,7 +1662,7 @@ impl Render for AudioEffectsModal {
                             .child(tr!("RG_MODE_LABEL")),
                     )
                     .child(
-                        segmented_control("effects-rg-mode")
+                        segmented_control("effects-rg-mode").dialog_palette()
                             .fit_content()
                             .option(ReplayGainMode::Off, tr!("RG_OFF"))
                             .option(ReplayGainMode::Auto, tr!("RG_AUTO"))
@@ -1767,9 +1768,9 @@ impl Render for AudioEffectsModal {
             .track_focus(&self.focus_handle)
             .w(px(card_w))
             .h(px(card_h))
-            .rounded(px(24.0))
+            .rounded(px(alert::RADIUS))
             .backdrop_filter(Material::Sheet.filters())
-            .bg(Material::Sheet.tint_color(theme.background_primary))
+            .bg(alert::surface(dark))
             .border_1()
             .border_color(glass::rim_border(dark))
             .shadow(vec![glass::contact_shadow(dark)])
@@ -1805,7 +1806,7 @@ impl Render for AudioEffectsModal {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(18.0))
+                                    .text_size(px(alert::TITLE_SIZE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
                                     .child(title_text),
@@ -1845,11 +1846,7 @@ impl Render for AudioEffectsModal {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(if dark {
-                rgba(0x000000_48)
-            } else {
-                rgba(0x0f1722_2c)
-            })
+            .bg(alert::scrim(dark))
             .flex()
             .items_center()
             .justify_center()

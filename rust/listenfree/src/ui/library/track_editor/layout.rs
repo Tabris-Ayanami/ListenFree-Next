@@ -293,6 +293,30 @@ impl EditorLayout {
         }
     }
 
+    /// Redesigned metadata editor: horizontal segment on normal windows, with
+    /// compact original layout only when the cover and labels cannot fit.
+    pub fn compute_sheet(viewport_w: f32, viewport_h: f32) -> Self {
+        let mut m = Self::compute(viewport_w, viewport_h);
+        if m.dialog.w < 540.0 || m.dialog.h < 250.0 { return m; }
+        m.tab_rail = Rect { x: HEADER_TEXT_X, y: 100.0,
+            w: (m.dialog.w - HEADER_TEXT_X - 24.0).min(360.0), h: 38.0 };
+        m.tab_rail_scroll_needed = false;
+        m.content.x = 24.0;
+        m.content.w = (m.dialog.w - 48.0).max(0.0);
+        m.full_field_w = (m.content.w - CONTENT_PADDING * 2.0).max(0.0);
+        let two_col = ((m.content.w - CONTENT_PAIR_OVERHEAD)*0.5).max(0.0);
+        m.single_column = two_col < NARROW_SINGLE_COLUMN_FIELD_THRESHOLD;
+        m.field_w = if m.single_column {m.full_field_w} else {two_col};
+        let basic_rows = if m.single_column {10.0} else {5.0};
+        let properties_rows = if m.single_column {9.0} else {5.0};
+        m.basic_min_height = CONTENT_PADDING*2.0 + SEARCH_BUTTON_HEIGHT + basic_rows*(FIELD_BLOCK_HEIGHT+CONTENT_ROW_SPACING);
+        m.properties_min_height = CONTENT_PADDING*2.0 + properties_rows*FIELD_BLOCK_HEIGHT + (properties_rows-1.0)*CONTENT_ROW_SPACING;
+        m.basic_scroll_needed = m.basic_min_height > m.content.h;
+        m.properties_scroll_needed = m.properties_min_height > m.content.h;
+        m.lyrics_box_w = (m.content.w-LYRICS_BOX_W_SUB).max(0.0);
+        m
+    }
+
     /// Centered dialog rect scaled by `scale` (for `0.96 -> 1.0` present/exit motion).
     pub fn scaled_dialog_rect(&self, scale: f32) -> Rect {
         let s = if scale.is_finite() {
@@ -764,5 +788,20 @@ mod tests {
         assert!(tdone);
 
         assert_eq!(lerp_rgba(0x0000_0000, 0xffff_ffff, 0.5), 0x8080_8080);
+    }
+}
+
+#[cfg(test)]
+mod sheet_tests {
+    use super::*;
+    #[test]
+    fn horizontal_segment_and_content_fit() {
+        for (w,h) in [(800.,600.),(1200.,700.),(2560.,1600.)] {
+            let m=EditorLayout::compute_sheet(w,h);
+            assert!(m.tab_rail.w >= 300. && m.tab_rail.y+m.tab_rail.h < m.content.y);
+            assert!(m.content.x+m.content.w <= m.dialog.w);
+            assert!((2.*m.field_w+CONTENT_PAIR_OVERHEAD-m.content.w).abs()<0.1);
+        }
+        assert_eq!(EditorLayout::compute_sheet(400.,400.),EditorLayout::compute(400.,400.));
     }
 }

@@ -497,10 +497,10 @@ fn palette_matches_exact_light_and_dark_qml_tokens() {
     assert_eq!(light.action_pressed_rgba, 0x60_6A_74_40);
     assert_eq!(light.action_border_rgba, 0x60_6A_74_16);
     assert_eq!(light.checkbox_bg_rgba(false), 0xF7_F7_F8_FF);
-    assert_eq!(light.checkbox_bg_rgba(true), 0x58_63_6D_FF);
+    assert_eq!(light.checkbox_bg_rgba(true), 0x00_7A_FF_FF);
     assert_eq!(light.checkbox_border_rgb(false, false), 0xB7_BB_C0);
-    assert_eq!(light.checkbox_border_rgb(false, true), 0x58_63_6D);
-    assert_eq!(light.checkbox_border_rgb(true, false), 0x58_63_6D);
+    assert_eq!(light.checkbox_border_rgb(false, true), 0x00_7A_FF);
+    assert_eq!(light.checkbox_border_rgb(true, false), 0x00_7A_FF);
 
     let dark = TransferPalette::for_theme(true);
     assert_eq!(dark.scrim_rgba, 0x10_15_19_86);
@@ -515,7 +515,7 @@ fn palette_matches_exact_light_and_dark_qml_tokens() {
     assert_eq!(dark.action_pressed_rgba, 0xFF_FF_FF_50);
     assert_eq!(dark.action_border_rgba, 0xFF_FF_FF_24);
     assert_eq!(dark.checkbox_bg_rgba(false), 0x46_51_5A_FF);
-    assert_eq!(dark.checkbox_bg_rgba(true), 0xB5_BD_C5_FF);
+    assert_eq!(dark.checkbox_bg_rgba(true), 0x0A_84_FF_FF);
 
     assert_eq!(checkbox_opacity(false, true), CHECKBOX_OPACITY_DISABLED);
     assert_eq!(checkbox_opacity(true, false), CHECKBOX_OPACITY_IDLE);

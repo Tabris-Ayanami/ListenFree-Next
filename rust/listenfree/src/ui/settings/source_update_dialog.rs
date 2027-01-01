@@ -1,6 +1,7 @@
 //! Original AppShell.qml sourceUpdateDialog (274–298) and AlertDialog.qml.
 //! A literal, profile-scoped notice from the approved source host. Its only
 //! external action is an explicit user-clicked, revalidated HTTPS link.
+use meliora_ui_core::components::alert;
 use super::original_transfer_dialog::{ButtonVisualState, TransferMotionStyle, layout::{self, DialogMotion, TransferPalette}};
 use crate::ui::{
     components::modal::{CloseModal, ModalActive},
@@ -9,10 +10,10 @@ use crate::ui::{
     util::{motion_style, reduced_motion_enabled},
 };
 use gpui::{
-    AnyElement, App, AppContext, ColorExt, Context, Entity, FocusHandle, FontWeight,
+    App, AppContext, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role,
     StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
-    prelude::FluentBuilder, px, rgb, rgba,
+    prelude::FluentBuilder, px,
 };
 use meliora_core::source_store::{self, SourceUpdateNotice};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -241,7 +242,7 @@ impl Render for SourceUpdateDialog {
         let vp = window.viewport_size();
         let vw = vp.width.as_f32();
         let vh = vp.height.as_f32();
-        let width = layout::dialog_card_width(vw).min((vw - 8.0).max(180.0));
+        let width = (vw - 32.0).clamp(180.0, 410.0);
         let message = notice.log.clone();
         let url = notice.url.clone();
         let busy = self.busy || !open;
@@ -253,21 +254,12 @@ impl Render for SourceUpdateDialog {
             self.secondary_button.advance(!busy, palette, now, color_ms, scale_ms);
         if primary_moving || secondary_moving { window.request_animation_frame(); }
         let dark = super::listenfree_shell::is_dark_theme(cx.global::<Theme>());
-        let accent = cx.global::<Theme>().button_primary;
-        let accent_text = cx.global::<Theme>().button_primary_text;
+        let accent = alert::blue(dark);
         let button = |id: &'static str, label: &'static str, primary: bool, focus: &FocusHandle,
             bg: u32, scale: f32, focused: bool, cx: &mut Context<Self>| {
-            let _ = bg;
-            div().id(id).min_w(px(layout::UI_BUTTON_MIN_WIDTH * scale)).h(px(layout::UI_BUTTON_HEIGHT * scale))
-                .px(px(layout::UI_BUTTON_PAD_X + 4.0)).rounded_full()
-                .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
-                .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
-                .border(px(if focused { 2.0 } else { 1.0 }))
-                .border_color(if focused { rgb(palette.accent_rgb).into() } else if primary { rgba(0xffffff_48) } else { meliora_ui_core::glass::rim_border(dark) })
-                .bg(if primary { accent.opacity(if dark { 0.82 } else { 0.90 }) } else { meliora_ui_core::glass::pill_tint(dark, false) })
-                .text_size(px(layout::UI_BUTTON_FONT_SIZE)).text_color(if primary { accent_text } else { rgb(palette.text_primary_rgb).into() })
-                .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .flex().items_center().justify_center()
+            let _ = (bg, scale);
+            alert::button_style(div().id(id).flex_1(), dark,
+                if primary{alert::ButtonTone::Primary}else{alert::ButtonTone::Neutral}, focused)
                 .when(busy, |d| d.opacity(layout::UI_BUTTON_DISABLED_OPACITY))
                 .when(!busy, |d| d.track_focus(focus).cursor_pointer().tab_index(0)
                     .on_hover(cx.listener(move |view, yes: &bool, _, cx| {
@@ -291,13 +283,10 @@ impl Render for SourceUpdateDialog {
                     .on_click(cx.listener(move |view, _, _, cx| view.finish(primary, cx))))
                 .role(Role::Button).child(label)
         };
-        let card = div().id("source-update-dialog-card")
-            .w(px(width * frame.scale)).min_h(px(layout::DIALOG_CARD_MIN_HEIGHT * frame.scale))
-            .m_auto().p(px(layout::DIALOG_CARD_INNER_PADDING)).flex_col().gap(px(layout::DIALOG_CONTENT_SPACING))
-            .rounded(px(24.0)).border_1().border_color(meliora_ui_core::glass::rim_border(dark))
-            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
-            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_bg_rgba))
-            .shadow_lg().role(Role::Dialog)
+        let card = alert::card(div().id("source-update-dialog-card")
+            .w(px(width * frame.scale)).max_h(px((vh-24.0).max(100.0)))
+            .m_auto().p(px(24.0)).flex().flex_col().gap(px(12.0)).items_center(),dark)
+            .role(Role::Dialog)
             .when(open, |d| d.occlude().track_focus(&self.dialog_focus)
                 .on_key_down(cx.listener(Self::key))
                 .on_action(cx.listener(|view, _: &CloseModal, _, cx| { view.finish(false, cx); cx.stop_propagation(); }))
@@ -308,21 +297,20 @@ impl Render for SourceUpdateDialog {
                     cx.stop_propagation();
                 }))
                 .on_any_mouse_down(|_,_,cx|cx.stop_propagation()))
+            .child(div().w_full().flex().justify_center().child(alert::badge(crate::ui::components::icons::DOWNLOAD, accent, dark, 48.0)))
             .child(div().w_full().text_center().font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(layout::TITLE_FONT_SIZE)).text_color(rgb(palette.text_primary_rgb)).child(title))
-            .child(div().id("source-update-log").w_full().max_h(px((vh - 220.0).clamp(60.0, 300.0)))
-                .rounded(px(14.0)).p(px(12.0))
-                .bg(if dark { rgba(0x10161e_54) } else { rgba(0xffffff_6a) })
-                .border_1().border_color(if dark { rgba(0xffffff_18) } else { rgba(0x1c2630_12) })
+                .text_size(px(alert::TITLE_SIZE)).text_color(alert::primary(dark)).child(title))
+            .child(div().id("source-update-log").w_full().max_h(px((vh - 310.0).clamp(40.0, 240.0)))
+                .rounded(px(14.0)).px(px(5.0)).py(px(4.0))
                 .overflow_y_scroll().whitespace_normal().text_center()
-                .text_size(px(layout::MESSAGE_FONT_SIZE)).line_height(px(layout::MESSAGE_LINE_HEIGHT))
-                .text_color(rgb(palette.text_secondary_rgb)).child(message))
+                .text_size(px(alert::BODY_SIZE)).line_height(px(20.0))
+                .text_color(alert::secondary(dark)).child(message))
             // Exact destination is displayed as inert text, not a hyperlink.
             .when_some(url, |d, url| d.child(div().id("source-update-url")
-                .w_full().h(px(24.0)).overflow_x_scroll().whitespace_nowrap()
-                .text_size(px(12.0)).text_color(rgb(palette.text_secondary_rgb)).child(url)))
+                .w_full().min_h(px(24.0)).overflow_x_scroll().whitespace_nowrap().text_center()
+                .text_size(px(12.0)).text_color(alert::secondary(dark)).child(url)))
             .when(self.failed, |d| d.child(div().text_center().text_size(px(12.0))
-                .text_color(rgb(palette.text_secondary_rgb)).child(if zh {
+                .text_color(alert::secondary(dark)).child(if zh {
                     "无法确认更新提示，请重试。"
                 } else { "Could not confirm the update notice. Try again." })))
             .child(div().h(px(layout::BUTTON_TOP_SPACER)))
@@ -333,7 +321,7 @@ impl Render for SourceUpdateDialog {
                     primary_bg, primary_scale, self.primary_button.focus.is_focused(window) && window.last_input_was_keyboard(), cx)));
         anchored().position(point(px(0.0),px(0.0))).child(deferred(
             div().id("source-update-dialog-overlay").w(vp.width).h(vp.height)
-                .flex().bg(rgba(palette.scrim_rgba)).opacity(frame.opacity)
+                .flex().bg(alert::scrim(dark)).opacity(frame.opacity)
                 .when(open, |d|d.occlude().on_any_mouse_down(cx.listener(|view,_,_,cx| view.finish(false,cx))))
                 .child(card)
         )).into_any_element()

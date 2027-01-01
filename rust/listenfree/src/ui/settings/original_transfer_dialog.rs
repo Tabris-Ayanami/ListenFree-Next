@@ -54,6 +54,7 @@ pub mod model;
 #[cfg(test)]
 mod tests;
 
+use meliora_ui_core::components::alert;
 use std::{rc::Rc, time::Instant};
 
 use gpui::{
@@ -501,11 +502,9 @@ impl OriginalTransferDialog {
                         .justify_center()
                         .when(checked, |d| {
                             d.child(
-                                div()
-                                    .text_size(px(layout::CHECKBOX_CHECK_FONT_SIZE))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.check_glyph_rgb))
-                                    .child(layout::CHECKBOX_CHECK_TEXT),
+                                crate::ui::components::icons::icon(crate::ui::components::icons::CHECK_BOLD)
+                                    .size(px(13.0))
+                                    .text_color(rgb(palette.check_glyph_rgb)),
                             )
                         }),
                 )
@@ -540,40 +539,11 @@ impl OriginalTransferDialog {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let dark = palette.text_primary_rgb > 0x80_80_80;
-        let accent = cx.global::<crate::ui::theme::Theme>().button_primary;
-        let accent_text = cx.global::<crate::ui::theme::Theme>().button_primary_text;
+        let accent_text = alert::primary_button(dark).1;
         let _ = bg_rgba;
-        let border_w = if focused {
-            layout::CHECKBOX_FOCUS_BORDER_WIDTH
-        } else {
-            layout::UI_BUTTON_BORDER_WIDTH
-        };
-        let border_color = if focused {
-            rgb(palette.accent_rgb).into()
-        } else if emphasized {
-            rgba(0xffffff_48)
-        } else {
-            meliora_ui_core::glass::rim_border(dark)
-        };
-
-        div()
-            .id(id)
-            .min_w(px(layout::UI_BUTTON_MIN_WIDTH * scale))
-            .h(px(layout::UI_BUTTON_HEIGHT * scale))
-            .px(px(layout::UI_BUTTON_PAD_X + 4.0))
-            .rounded_full()
-            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
-            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
-            .bg(if emphasized {
-                accent.opacity(if dark { 0.82 } else { 0.90 })
-            } else {
-                meliora_ui_core::glass::pill_tint(dark, false)
-            })
-            .border(px(border_w))
-            .border_color(border_color)
-            .flex()
-            .items_center()
-            .justify_center()
+        let _ = scale;
+        alert::button_style(div().id(id).flex_1(), dark,
+            if emphasized{alert::ButtonTone::Primary}else{alert::ButtonTone::Neutral}, focused)
             .role(Role::Button)
             .track_focus(&focus)
             .key_context("OriginalTransferDialogControl")
@@ -834,21 +804,11 @@ impl Render for OriginalTransferDialog {
             );
         }
 
-        let card = div()
+        let dark = self.state.snapshot().theme.is_dark();
+        let card = alert::card(div()
             .id("settings-transfer-dialog-card")
-            .occlude()
-            .m_auto()
-            .flex_shrink_0()
-            .w(px(card_w))
-            .min_h(px(card_min_h))
-            .p(px(card_inner_pad))
-            .rounded(px(24.0))
-            .overflow_hidden()
-            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
-            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_bg_rgba))
-            .border_1()
-            .border_color(meliora_ui_core::glass::rim_border(self.state.snapshot().theme.is_dark()))
-            .shadow_lg()
+            .occlude().m_auto().flex_shrink_0()
+            .w(px(card_w)).min_h(px(card_min_h)).p(px(card_inner_pad)),dark)
             .role(Role::Dialog)
             .when(is_open, |d| {
                 d.track_focus(&self.dialog_focus)
@@ -881,12 +841,15 @@ impl Render for OriginalTransferDialog {
                     .flex()
                     .flex_col()
                     .gap(px(layout::DIALOG_CONTENT_SPACING))
+                    .child(div().w_full().flex().justify_center().child(alert::badge(
+                        crate::ui::components::icons::SETTINGS,
+                        alert::blue(dark), dark, 44.0)))
                     .child(
                         div()
                             .w_full()
                             .text_center()
                             .whitespace_normal()
-                            .text_size(px(layout::TITLE_FONT_SIZE))
+                            .text_size(px(alert::TITLE_SIZE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_primary_rgb))
                             .child(title_text),
@@ -896,8 +859,8 @@ impl Render for OriginalTransferDialog {
                             .w_full()
                             .text_center()
                             .whitespace_normal()
-                            .text_size(px(layout::MESSAGE_FONT_SIZE))
-                            .line_height(px(layout::MESSAGE_LINE_HEIGHT))
+                            .text_size(px(13.0))
+                            .line_height(px(19.0))
                             .text_color(rgb(palette.text_secondary_rgb))
                             .child(message_text),
                     )
@@ -925,7 +888,7 @@ impl Render for OriginalTransferDialog {
                     .w(px(vw))
                     .h(px(vh))
                     .rounded(px(overlay_radius))
-                    .bg(rgba(palette.scrim_rgba))
+                    .bg(alert::scrim(dark))
                     .opacity(frame.opacity)
                     .overflow_y_scroll()
                     .overflow_x_scroll()

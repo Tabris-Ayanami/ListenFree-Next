@@ -934,7 +934,7 @@ impl Render for DownloadHost{
         if let Some(picker)=self.picker.as_ref(){
             use meliora_ui_core::glass;
             let weak=cx.weak_entity();let options=picker.specs.clone();let batch_count=picker.tracks.len();
-            let sheet_theme=cx.global::<Theme>().clone();
+            let sheet_theme=meliora_ui_core::canvas_background::accent_theme(cx).clone();
             let dark=is_dark_surface(&sheet_theme);
             let divider=if dark{rgba(0xffffff_1a)}else{rgba(0x000000_12)};
             let group_bg=if dark{rgba(0xffffff_0c)}else{rgba(0x000000_06)};
@@ -992,37 +992,19 @@ impl Render for DownloadHost{
                             .child(l(z,"取消","Cancel"))))));
         }
         if self.deleting.is_some(){
-            use meliora_ui_core::glass;
+            use meliora_ui_core::components::alert;
             let weak=cx.weak_entity();
-            let sheet_theme=cx.global::<Theme>().clone();
-            let dark=is_dark_surface(&sheet_theme);
-            let divider=if dark{rgba(0xffffff_1a)}else{rgba(0x000000_12)};
-            let pill_bg=glass::pill_tint(dark,false);
-            let pill_hover=glass::pill_hover_tint(dark,false);
-            let pill_active=glass::pill_tint(dark,true);
-            let pill_border=glass::rim_border(dark);
-            let danger_bg=sheet_theme.button_danger.opacity(if dark{0.84}else{0.92});
-            let danger_hover=sheet_theme.button_danger_hover.opacity(if dark{0.92}else{0.98});
-            let danger_active=sheet_theme.button_danger_active;
-            let danger_border=if dark{rgba(0xffffff_44)}else{rgba(0xffffff_96)};
-            root=root.child(modal().on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|{this.deleting=None;cx.notify();});})
-                .child(div().id("download-delete-confirm").w(px(390.)).max_w_full().flex().flex_col()
-                    .child(div().px(px(22.)).pt(px(20.)).pb(px(18.)).flex().flex_col().gap(px(8.))
-                        .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(sheet_theme.text).child(l(z,"删除下载文件","Delete downloaded file")))
-                        .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(sheet_theme.text_secondary).child(l(z,"将此音频移入回收站，并移除下载记录。","Move this audio to the recycle bin and remove its record."))))
-                    .child(div().px(px(22.)).py(px(14.)).border_t_1().border_color(divider).flex().items_center().justify_end().gap(px(10.))
-                        .child(div().id("delete-download-cancel").h(px(32.)).px(px(16.)).rounded_full()
-                            .flex().items_center().justify_center().cursor_pointer()
-                            .bg(pill_bg).border_1().border_color(pill_border).shadow(vec![glass::pill_shadow(dark)])
-                            .hover(move|s|s.bg(pill_hover)).active(move|s|s.bg(pill_active))
-                            .text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(sheet_theme.text)
+            let dark=is_dark_surface(cx.global::<Theme>());
+            root=root.child(modal().alert().on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|{this.deleting=None;cx.notify();});})
+                .child(div().id("download-delete-confirm").w(px(384.)).max_w_full().p(px(24.)).flex().flex_col().items_center().gap(px(12.))
+                    .child(alert::badge(crate::ui::components::icons::TRASH, alert::warning_color(dark),dark,48.0))
+                    .child(div().w_full().text_center().text_size(px(alert::TITLE_SIZE)).font_weight(FontWeight::SEMIBOLD).child(l(z,"删除下载文件","Delete downloaded file")))
+                    .child(div().w_full().text_center().text_size(px(alert::BODY_SIZE)).line_height(px(20.)).text_color(alert::secondary(dark)).child(l(z,"将此音频移入回收站，并移除下载记录。","Move this audio to the recycle bin and remove its record.")))
+                    .child(div().w_full().flex().items_center().gap(px(10.))
+                        .child(alert::button_style(div().id("delete-download-cancel").flex_1(),dark,alert::ButtonTone::Neutral,false).cursor_pointer()
                             .on_click(cx.listener(|this,_,_,cx|{this.deleting=None;cx.notify();}))
                             .child(l(z,"取消","Cancel")))
-                        .child(div().id("delete-download-confirm").h(px(32.)).px(px(18.)).rounded_full()
-                            .flex().items_center().justify_center().cursor_pointer()
-                            .bg(danger_bg).border_1().border_color(danger_border).shadow(vec![glass::pill_shadow(dark)])
-                            .hover(move|s|s.bg(danger_hover)).active(move|s|s.bg(danger_active))
-                            .text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(sheet_theme.button_danger_text)
+                        .child(alert::button_style(div().id("delete-download-confirm").flex_1(),dark,alert::ButtonTone::Danger,false).cursor_pointer()
                             .on_click(cx.listener(|this,_,_,cx|this.recycle_confirmed(cx)))
                             .child(l(z,"删除","Delete"))))));
         }

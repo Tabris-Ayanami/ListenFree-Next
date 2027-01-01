@@ -33,6 +33,7 @@
 pub mod layout;
 pub mod model;
 
+use meliora_ui_core::components::alert;
 use std::{ops::Range, path::PathBuf, rc::Rc, time::Instant};
 
 use cntp_i18n::tr;
@@ -2103,13 +2104,32 @@ impl TrackEditorDialog {
         palette: EditorPalette,
         dark: bool,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::AnyElement {
         let active_tab = self.session.selected_tab();
         let tab_labels: [SharedString; 3] = [
             tr!("LF_TRACK_EDITOR_TAB_BASIC", "Basic Info").into(),
             tr!("LYRICS").into(),
             tr!("LF_TRACK_EDITOR_TAB_PROPERTIES", "File Info").into(),
         ];
+        if m.tab_rail.w > layout::TAB_RAIL_WIDTH {
+            let cell = (m.tab_rail.w - 10.0)/3.0;
+            return div().id("lf-track-editor-horizontal-tabs").absolute()
+                .left(px(m.tab_rail.x)).top(px(m.tab_rail.y)).w(px(m.tab_rail.w)).h(px(m.tab_rail.h))
+                .rounded_full().bg(alert::inset(dark)).border_1().border_color(glass::rim_border(dark))
+                .child(div().relative().size_full().p(px(4.0))
+                    .child(div().absolute().left(px(4.0+cell*self.tab_pos.clamp(0.0,2.0)))
+                        .top(px(4.0)).w(px(cell)).h(px(m.tab_rail.h-10.0))
+                        .rounded_full().bg(glass::pill_tint(dark,true)).shadow(vec![glass::pill_shadow(dark)]))
+                    .child(div().size_full().flex().children(EditorTab::ALL.iter().enumerate().map(|(idx,&tab)| {
+                        div().id(("lf-track-editor-tab",idx as u64)).w(px(cell)).h(px(m.tab_rail.h-10.0))
+                            .rounded_full().flex().items_center().justify_center().cursor_pointer()
+                            .font_weight(if active_tab==tab {FontWeight::SEMIBOLD} else {FontWeight::NORMAL})
+                            .text_size(px(13.0)).text_color(if active_tab==tab {alert::primary(dark)} else {alert::secondary(dark)})
+                            .hover(move |d|d.bg(glass::pill_hover_tint(dark,false)))
+                            .on_click(cx.listener(move |this,_,_,cx|this.select_tab(tab,cx)))
+                            .child(tab_labels[idx].clone())
+                    })))).into_any_element();
+        }
         let active_border = if dark {
             rgba(0xffffff_64)
         } else {
@@ -2207,7 +2227,7 @@ impl TrackEditorDialog {
                                     .child(ch)
                             }))
                     })),
-            )
+            ).into_any_element()
     }
 
     fn render_editable_field(
@@ -2241,12 +2261,8 @@ impl TrackEditorDialog {
                 div()
                     .w_full()
                     .h(px(layout::FIELD_INPUT_HEIGHT))
-                    .rounded(px(layout::FIELD_INPUT_RADIUS))
-                    .bg(if dark {
-                        rgba(0x0b0f14_4a)
-                    } else {
-                        rgba(0xffffff_9c)
-                    })
+                    .rounded(px(10.0))
+                    .bg(alert::inset(dark))
                     .border_1()
                     .border_color(if focused {
                         accent_border
@@ -2297,12 +2313,8 @@ impl TrackEditorDialog {
                 div()
                     .w_full()
                     .h(px(layout::FIELD_INPUT_HEIGHT))
-                    .rounded(px(layout::FIELD_INPUT_RADIUS))
-                    .bg(if dark {
-                        rgba(0x0b0f14_30)
-                    } else {
-                        rgba(0x000000_08)
-                    })
+                    .rounded(px(10.0))
+                    .bg(alert::inset(dark))
                     .border_1()
                     .border_color(if dark {
                         rgba(0xffffff_18)
@@ -2812,7 +2824,7 @@ impl Render for TrackEditorDialog {
         }
 
         let vp = window.viewport_size();
-        let m = EditorLayout::compute(vp.width.into(), vp.height.into());
+        let m = EditorLayout::compute_sheet(vp.width.into(), vp.height.into());
         let scaled = m.scaled_dialog_rect(self.dialog_scale);
 
         let fallback_title: SharedString = tr!("UNKNOWN_TRACK").into();
@@ -2846,19 +2858,7 @@ impl Render for TrackEditorDialog {
             _ => None,
         };
 
-        let accent = cx
-            .try_global::<Theme>()
-            .map(|t| (t.button_primary, t.button_primary_text))
-            .unwrap_or_else(|| {
-                (
-                    if dark {
-                        rgba(0x0a84ff_e6)
-                    } else {
-                        rgba(0x007aff_f0)
-                    },
-                    rgb(0xffffff),
-                )
-            });
+        let accent=alert::primary_button(dark);
 
         let basic_page = self
             .render_basic_page(&m, palette, dark, accent, window, cx)
@@ -2925,9 +2925,9 @@ impl Render for TrackEditorDialog {
             .top(px(scaled.y))
             .w(px(scaled.w))
             .h(px(scaled.h))
-            .rounded(px(layout::DIALOG_RADIUS))
+            .rounded(px(alert::RADIUS))
             .backdrop_filter(Material::Sheet.filters())
-            .bg(Material::Sheet.tint((palette.dialog_surface_rgb << 8) | 0xff))
+            .bg(alert::surface(dark))
             .border_1()
             .border_color(glass::rim_border(dark))
             .shadow_lg()
@@ -2999,11 +2999,7 @@ impl Render for TrackEditorDialog {
                     .w(px(m.content.w))
                     .h(px(m.content.h))
                     .rounded(px(layout::CONTENT_RADIUS))
-                    .bg(if dark {
-                        rgba(0xffffff_0e)
-                    } else {
-                        rgba(0xffffff_78)
-                    })
+                    .bg(alert::inset(dark))
                     .border_1()
                     .border_color(if dark {
                         rgba(0xffffff_22)
@@ -3065,7 +3061,7 @@ impl Render for TrackEditorDialog {
                     .w(vp.width)
                     .h(vp.height)
                     .opacity(self.dialog_opacity.clamp(0.0, 1.0))
-                    .bg(rgba(palette.scrim_rgba))
+                    .bg(alert::scrim(dark))
                     .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         this.request_close(window, cx);

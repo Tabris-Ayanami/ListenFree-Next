@@ -137,12 +137,13 @@ impl Render for FavoritePopup {
             if self.pending_focus{self.pending_focus=false;self.name.read(cx).focus_handle().focus(window,cx);}
             let valid=!state.busy&&!self.name.read(cx).value(cx).trim().is_empty();let weak=cx.entity().downgrade();
             let input=self.name.read(cx).input_model();let focus=self.name.read(cx).focus_handle();
-            let theme = cx.global::<Theme>();
+            let theme = meliora_ui_core::canvas_background::accent_theme(cx);
             let dark = theme.text.red > 0.5;
             let secondary = theme.text_secondary;
-            return modal().corner_radius(px(24.)).on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.cancel_create(cx));})
+            return modal().alert().on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.cancel_create(cx));})
                 .child(div().w(px(460.)).min_h(px(218.)).max_w_full().p(px(24.)).flex().flex_col().gap(px(12.))
-                    .child(div().w_full().text_center().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"新建收藏歌单","New favorite playlist")))
+                    .child(div().w_full().flex().justify_center().child(meliora_ui_core::components::alert::badge(crate::ui::components::icons::PLAYLIST_ADD,meliora_ui_core::components::alert::blue(dark),dark,44.0)))
+                    .child(div().w_full().text_center().text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"新建收藏歌单","New favorite playlist")))
                     .child(div().w_full().text_center().text_size(px(12.)).line_height(px(15.)).text_color(secondary).child(l(z,"输入名称，将当前歌曲收藏到新歌单","Enter a name to save the selected track to a new playlist.")))
                     .child(div().id("favorite-name-field").track_focus(&focus).h(px(40.)).w_full().rounded(px(12.))
                         .border_1().border_color(meliora_ui_core::glass::rim_border(dark))
@@ -150,9 +151,9 @@ impl Render for FavoritePopup {
                         .px(px(12.)).flex().items_center()
                         .on_click(move|_,window,cx|focus.focus(window,cx)).child(div().flex_1().min_w(px(0.)).text_size(px(13.)).child(input)))
                     .child(div().h(px(2.)))
-                    .child(div().flex().justify_center().gap(px(10.)).child(button().id("favorite-create-cancel").size(ButtonSize::Regular).min_w(px(76.)).h(px(38.)).rounded_full().px(px(16.)).text_size(px(13.)).child(l(z,"取消","Cancel"))
+                    .child(div().flex().justify_center().gap(px(10.)).child(meliora_ui_core::components::alert::button_style(div().id("favorite-create-cancel").flex_1(),dark,meliora_ui_core::components::alert::ButtonTone::Neutral,false).cursor_pointer().child(l(z,"取消","Cancel"))
                         .on_click(cx.listener(|this,_,_,cx|this.cancel_create(cx))))
-                        .child(button().id("favorite-create-save").size(ButtonSize::Regular).min_w(px(76.)).h(px(38.)).rounded_full().px(px(16.)).text_size(px(13.)).intent(ButtonIntent::Primary).child(l(z,"新建并收藏","Create and add"))
+                        .child(meliora_ui_core::components::alert::button_style(div().id("favorite-create-save").flex_1(),dark,meliora_ui_core::components::alert::ButtonTone::Primary,false).cursor_pointer().child(l(z,"新建并收藏","Create and add"))
                             .when(!valid,|b|b.opacity(0.38)).when(valid,|b|b.on_click(cx.listener(|this,_,_,cx|this.submit(cx)))))))
                 .into_any_element();
         }

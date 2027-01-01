@@ -2133,7 +2133,7 @@ impl ListenFreeAccountCookieDialog {
                     .rounded_full()
                     .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
                     .shadow(vec![meliora_ui_core::glass::pill_shadow(snap.theme.is_dark())])
-                    .bg(cx.global::<crate::ui::theme::Theme>().button_primary.opacity(if snap.theme.is_dark() { 0.82 } else { 0.90 }))
+                    .bg(meliora_ui_core::components::alert::primary_button(snap.theme.is_dark()).0)
                     .border(px(if save_focused { 2.0 } else { 1.0 }))
                     .border_color(if save_focused {
                         rgba((palette.accent_rgb << 8) | 0xFF)
@@ -2148,7 +2148,7 @@ impl ListenFreeAccountCookieDialog {
                             .whitespace_nowrap()
                             .text_size(px(layout::UI_BUTTON_FONT_SIZE))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.global::<crate::ui::theme::Theme>().button_primary_text)
+                            .text_color(meliora_ui_core::components::alert::primary_button(snap.theme.is_dark()).1)
                             .child(copy.save),
                     )
             })

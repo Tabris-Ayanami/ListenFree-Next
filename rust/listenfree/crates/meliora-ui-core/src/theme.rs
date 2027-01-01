@@ -445,7 +445,7 @@ impl Default for Theme {
             text: rgb(0xF1F3F5),
             text_secondary: rgb(0x9E9FA7),
             text_disabled: rgb(0x52545A),
-            text_link: rgb(0x6366F1),
+            text_link: rgb(0xF4F6F8),
 
             nav_button_hover: rgb(0x1D2028),
             nav_button_hover_border: rgba(0xFFFFFF14),
@@ -458,7 +458,7 @@ impl Default for Theme {
             playback_button_hover: rgb(0x2A2E3B),
             playback_button_active: rgb(0x101217),
             playback_button_border: rgba(0x00000000),
-            playback_button_toggled: rgb(0x6366F1),
+            playback_button_toggled: rgb(0xF4F6F8),
             playback_button_repeat_one: rgb(0x10B981),
             stop_after_current_indicator: rgb(0xF59E0B),
 
@@ -470,19 +470,19 @@ impl Default for Theme {
             queue_item_hover: rgb(0x1D2028),
             queue_item_active: rgb(0x171920),
             queue_item_current: rgb(0x262A36),
-            queue_item_selected: rgb(0x2A3148),
+            queue_item_selected: rgb(0x30343A),
 
             close_button: rgba(0x00000000),
             close_button_hover: rgb(0x7E2C2C),
             close_button_active: rgb(0x5B1D1D),
 
-            button_primary: rgb(0x4F46E5),
-            button_primary_border: rgb(0x6366F1),
-            button_primary_hover: rgb(0x6366F1),
-            button_primary_border_hover: rgb(0x818CF8),
-            button_primary_active: rgb(0x3730A3),
-            button_primary_border_active: rgb(0x4338CA),
-            button_primary_text: rgb(0xFFFFFF),
+            button_primary: rgb(0xF2F4F7),
+            button_primary_border: rgba(0xFFFFFF70),
+            button_primary_hover: rgb(0xFFFFFF),
+            button_primary_border_hover: rgba(0xFFFFFF70),
+            button_primary_active: rgb(0xDBE0E6),
+            button_primary_border_active: rgba(0xFFFFFF70),
+            button_primary_text: rgb(0x11151C),
 
             button_secondary: rgb(0x22252E),
             button_secondary_border: rgb(0x313542),
@@ -508,20 +508,20 @@ impl Default for Theme {
             button_danger_border_active: rgb(0x650707),
             button_danger_text: rgb(0xE9D4D4),
 
-            slider_foreground: rgb(0x6366F1),
+            slider_foreground: rgb(0xF4F6F8),
             slider_background: rgb(0x282B36),
 
             eq_grid_line: rgb(0x1F222B),
             eq_grid_line_zero: rgb(0x2C303D),
-            eq_curve: rgb(0x6366F1),
-            eq_curve_fill: rgba(0x6366F133),
-            eq_band_curve: rgb(0x818CF8),
+            eq_curve: rgb(0xF4F6F8),
+            eq_curve_fill: rgba(0xF4F6F829),
+            eq_band_curve: rgb(0xFFFFFF),
             eq_dot: rgb(0x9E9FA7),
-            eq_dot_selected: rgb(0x6366F1),
+            eq_dot_selected: rgb(0xF4F6F8),
             eq_dot_disabled: rgb(0x52545A),
             eq_spectrum_pre: rgba(0x9E9FA71A),
-            eq_spectrum_post: rgba(0x6366F126),
-            eq_spectrum_edge: rgba(0x6366F199),
+            eq_spectrum_post: rgba(0xF4F6F824),
+            eq_spectrum_edge: rgba(0xF4F6F88F),
 
             elevated_background: rgb(0x1B1D23),
             elevated_border_color: rgba(0xFFFFFF18),
@@ -534,9 +534,9 @@ impl Default for Theme {
 
             modal_overlay_bg: rgba(0x00000066),
 
-            text_input_selection: rgba(0x6366F144),
+            text_input_selection: rgba(0xFFFFFF33),
             caret_color: rgb(0xF1F3F5),
-            text_highlight_background: rgba(0x6366F130),
+            text_highlight_background: rgba(0xFFFFFF25),
 
             palette_item_hover: rgb(0x232630),
             palette_item_border_hover: rgba(0xFFFFFF18),
@@ -567,7 +567,7 @@ impl Default for Theme {
             callout_border: rgba(0x5B45008E),
             callout_text: rgb(0xF0EBDE),
 
-            liked_song: rgb(0x688CF0),
+            liked_song: rgb(0xF4F6F8),
 
             status_success: rgb(0x63C58D),
             status_error: rgb(0xE54D4D),
@@ -620,7 +620,7 @@ impl Theme {
             text: rgb(0x1A1D20),
             text_secondary: rgb(0x6C757D),
             text_disabled: rgb(0xADB5BD),
-            text_link: rgb(0x4F46E5),
+            text_link: rgb(0x181C22),
 
             nav_button_hover: rgb(0xF1F3F5),
             nav_button_hover_border: rgba(0x0000000A),
@@ -633,7 +633,7 @@ impl Theme {
             playback_button_hover: rgb(0xEEF2F6),
             playback_button_active: rgb(0xDEE2E6),
             playback_button_border: rgba(0x00000000),
-            playback_button_toggled: rgb(0x4F46E5),
+            playback_button_toggled: rgb(0x181C22),
             playback_button_repeat_one: rgb(0x10B981),
             stop_after_current_indicator: rgb(0xF59E0B),
 
@@ -645,18 +645,18 @@ impl Theme {
             queue_item_hover: rgb(0xF1F3F5),
             queue_item_active: rgb(0xE9ECEF),
             queue_item_current: rgb(0xEEF2F8),
-            queue_item_selected: rgb(0xE0E7FF),
+            queue_item_selected: rgb(0xE3E6EA),
 
             close_button: rgba(0x00000000),
             close_button_hover: rgb(0xD05555),
             close_button_active: rgb(0xA83A3A),
 
-            button_primary: rgb(0x4F46E5),
-            button_primary_border: rgb(0x4338CA),
-            button_primary_hover: rgb(0x6366F1),
-            button_primary_border_hover: rgb(0x4F46E5),
-            button_primary_active: rgb(0x3730A3),
-            button_primary_border_active: rgb(0x312E81),
+            button_primary: rgb(0x1C2128),
+            button_primary_border: rgba(0x00000038),
+            button_primary_hover: rgb(0x2E3540),
+            button_primary_border_hover: rgba(0x00000038),
+            button_primary_active: rgb(0x0F1217),
+            button_primary_border_active: rgba(0x00000038),
             button_primary_text: rgb(0xFFFFFF),
 
             button_secondary: rgb(0xF1F3F5),
@@ -683,20 +683,20 @@ impl Theme {
             button_danger_border_active: rgb(0xA63A33),
             button_danger_text: rgb(0xFFFFFF),
 
-            slider_foreground: rgb(0x4F46E5),
+            slider_foreground: rgb(0x181C22),
             slider_background: rgb(0xE9ECEF),
 
             eq_grid_line: rgb(0xE9ECEF),
             eq_grid_line_zero: rgb(0xDEE2E6),
-            eq_curve: rgb(0x4F46E5),
-            eq_curve_fill: rgba(0x4F46E52A),
-            eq_band_curve: rgb(0x6366F1),
+            eq_curve: rgb(0x181C22),
+            eq_curve_fill: rgba(0x181C221F),
+            eq_band_curve: rgb(0x363B40),
             eq_dot: rgb(0x6C757D),
-            eq_dot_selected: rgb(0x4F46E5),
+            eq_dot_selected: rgb(0x181C22),
             eq_dot_disabled: rgb(0xADB5BD),
             eq_spectrum_pre: rgba(0x6C757D1F),
-            eq_spectrum_post: rgba(0x4F46E52B),
-            eq_spectrum_edge: rgba(0x4F46E599),
+            eq_spectrum_post: rgba(0x181C221F),
+            eq_spectrum_edge: rgba(0x181C227A),
 
             elevated_background: rgb(0xFFFFFF),
             elevated_border_color: rgba(0x00000012),
@@ -709,9 +709,9 @@ impl Theme {
 
             modal_overlay_bg: rgba(0x00000040),
 
-            text_input_selection: rgba(0x4F46E533),
+            text_input_selection: rgba(0x181C2226),
             caret_color: rgb(0x1A1D20),
-            text_highlight_background: rgba(0x4F46E52A),
+            text_highlight_background: rgba(0x181C221F),
 
             palette_item_hover: rgb(0xF1F3F5),
             palette_item_border_hover: rgba(0x0000000D),
@@ -742,7 +742,7 @@ impl Theme {
             callout_border: rgba(0xB98A2E99),
             callout_text: rgb(0x4A3A12),
 
-            liked_song: rgb(0x3B63E8),
+            liked_song: rgb(0x181C22),
 
             status_success: rgb(0x2FA96B),
             status_error: rgb(0xD64545),

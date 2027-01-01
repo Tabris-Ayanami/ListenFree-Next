@@ -51,6 +51,7 @@
 pub mod layout;
 pub mod model;
 
+use meliora_ui_core::components::alert;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -1100,54 +1101,10 @@ impl ShortcutSettingsSection {
         on_release: impl Fn(&gpui::MouseUpEvent, &mut Window, &mut App) + 'static,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        let bg = if pressed {
-            palette.action_pressed_rgba
-        } else if hovered {
-            palette.action_hover_rgba
-        } else {
-            palette.action_surface_rgba
-        };
         let dark = palette.dialog_title_rgb > 0x80_80_80;
-        let _ = bg;
-        let scale = if pressed {
-            layout::UI_BUTTON_PRESSED_SCALE
-        } else {
-            1.0
-        };
-        let h = layout::UI_BUTTON_HEIGHT * scale;
-
-        div()
-            .id(id)
-            .min_w(px(layout::UI_BUTTON_MIN_WIDTH * scale))
-            .h(px(h))
-            .px(px(layout::UI_BUTTON_PAD_X_TOTAL * 0.5 + 4.0))
-            .rounded_full()
-            .backdrop_filter(meliora_ui_core::glass::Material::GlassControl.filters())
-            .shadow(vec![meliora_ui_core::glass::pill_shadow(dark)])
-            .bg(if emphasized {
-                if pressed {
-                    rgba(0xd64848_ee)
-                } else if hovered {
-                    rgba(0xd64848_d8)
-                } else {
-                    rgba(0xd64848_c4)
-                }
-            } else if pressed {
-                meliora_ui_core::glass::pill_tint(dark, true)
-            } else if hovered {
-                meliora_ui_core::glass::pill_hover_tint(dark, false)
-            } else {
-                meliora_ui_core::glass::pill_tint(dark, false)
-            })
-            .border_1()
-            .border_color(if emphasized {
-                rgba(0xffffff_48)
-            } else {
-                meliora_ui_core::glass::rim_border(dark)
-            })
-            .flex()
-            .items_center()
-            .justify_center()
+        let _ = (hovered, pressed);
+        alert::button_style(div().id(id).flex_1(), dark,
+            if emphasized{alert::ButtonTone::Danger}else{alert::ButtonTone::Neutral}, false)
             .cursor_pointer()
             .on_hover(on_hover)
             .on_mouse_down(MouseButton::Left, on_press)
@@ -1157,16 +1114,16 @@ impl ShortcutSettingsSection {
             .on_click(on_click)
             .child(
                 div()
-                    .text_size(px(layout::UI_BUTTON_FONT_SIZE))
+                    .text_size(px(14.0))
                     .font_weight(if emphasized {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
                     .text_color(if emphasized {
-                        rgb(0xffffff)
+                        alert::button_colors(alert::ButtonTone::Danger,dark).1
                     } else {
-                        rgb(palette.dialog_title_rgb)
+                        alert::primary(dark)
                     })
                     .child(label),
             )
@@ -1185,7 +1142,7 @@ impl ShortcutSettingsSection {
             .reset_dialog_group()
             .unwrap_or(self.dialog_motion.last_group);
         let chinese = self.session.is_chinese();
-        let base_w = layout::reset_dialog_card_width(viewport_w);
+        let base_w = (viewport_w - 32.0).clamp(180.0, 384.0);
         let card_w = base_w * self.dialog_motion.scale;
         let card_min_h = layout::DIALOG_CARD_MIN_HEIGHT * self.dialog_motion.scale;
 
@@ -1251,7 +1208,7 @@ impl ShortcutSettingsSection {
                     .occlude()
                     .w(px(viewport_w))
                     .h(px(viewport_h))
-                    .bg(rgba(palette.scrim_rgba))
+                    .bg(alert::scrim(palette.dialog_title_rgb > 0x80_80_80))
                     .opacity(self.dialog_motion.opacity)
                     .flex()
                     .items_center()
@@ -1260,18 +1217,10 @@ impl ShortcutSettingsSection {
                         this.cancel_reset_dialog(window, cx);
                     }))
                     .child(
-                        div()
-                            .id("lf-shortcut-reset-card")
-                            .occlude()
-                            .w(px(card_w))
-                            .min_h(px(card_min_h))
-                            .rounded(px(24.0))
-                            .p(px(layout::DIALOG_CARD_PAD))
-                            .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
-                            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.dialog_bg_rgba))
-                            .border_1()
-                            .border_color(meliora_ui_core::glass::rim_border(palette.dialog_title_rgb > 0x80_80_80))
-                            .shadow_lg()
+                        alert::card(div()
+                            .id("lf-shortcut-reset-card").occlude()
+                            .w(px(card_w)).min_h(px(card_min_h))
+                            .p(px(24.0)), palette.dialog_title_rgb > 0x80_80_80)
                             .role(gpui::Role::Dialog)
                             .track_focus(&self.dialog_focus)
                             .key_context("ListenFreeShortcutCapture")
@@ -1298,28 +1247,31 @@ impl ShortcutSettingsSection {
                             .items_center()
                             .justify_center()
                             .gap(px(layout::DIALOG_CONTENT_SPACING))
+                            .child(alert::badge(crate::ui::components::icons::REFRESH,
+                                alert::warning_color(palette.dialog_title_rgb > 0x80_80_80),
+                                palette.dialog_title_rgb > 0x80_80_80, 48.0))
                             .child(
                                 div()
                                     .w_full()
                                     .text_center()
-                                    .text_size(px(layout::DIALOG_TITLE_FONT_SIZE))
+                                    .text_size(px(alert::TITLE_SIZE))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.dialog_title_rgb))
+                                    .text_color(alert::primary(palette.dialog_title_rgb > 0x80_80_80))
                                     .child(ShortcutGroup::reset_dialog_title(chinese)),
                             )
                             .child(
                                 div()
                                     .w_full()
                                     .text_center()
-                                    .text_size(px(layout::DIALOG_MESSAGE_FONT_SIZE))
+                                    .text_size(px(alert::BODY_SIZE))
                                     .line_height(px(layout::DIALOG_MESSAGE_LINE_HEIGHT))
-                                    .text_color(rgb(palette.dialog_message_rgb))
+                                    .text_color(alert::secondary(palette.dialog_title_rgb > 0x80_80_80))
                                     .child(group.reset_dialog_message(chinese)),
                             )
                             .child(
                                 div()
                                     .pt(px(2.0))
-                                    .flex()
+                                    .w_full().flex()
                                     .items_center()
                                     .justify_center()
                                     .gap(px(layout::DIALOG_BUTTON_GAP))

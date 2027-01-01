@@ -27,6 +27,7 @@ pub struct SegmentedControl<T: Clone + PartialEq + 'static> {
     selected: Option<T>,
     on_change: Option<Rc<ChangeHandler<T>>>,
     fit_content: bool,
+    dialog_palette: bool,
     div: Div,
 }
 
@@ -35,6 +36,8 @@ impl<T: Clone + PartialEq + 'static> SegmentedControl<T> {
         self.selected = Some(selected);
         self
     }
+
+    pub fn dialog_palette(mut self)->Self{self.dialog_palette=true;self}
 
     pub fn fit_content(mut self) -> Self {
         self.fit_content = true;
@@ -77,7 +80,8 @@ impl<T: Clone + PartialEq + 'static> Styled for SegmentedControl<T> {
 
 impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = crate::canvas_background::accent_theme(cx);
+        let dialog_theme=self.dialog_palette.then(||super::alert::dialog_theme(cx));
+        let theme=dialog_theme.as_ref().unwrap_or_else(||crate::canvas_background::accent_theme(cx));
         let bg = theme.background_primary;
         let dark = 0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5;
 
@@ -119,6 +123,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
                 .rounded_full()
                 .when(is_selected, |this| {
                     this.bg(theme.button_primary)
+                        .when(self.dialog_palette,|d|d.backdrop_filter(crate::glass::Material::GlassControl.filters()))
                         .border_1()
                         .border_color(gpui::rgba(0xffffff_3a))
                         .text_color(theme.button_primary_text)
@@ -168,6 +173,7 @@ pub fn segmented_control<T: Clone + PartialEq + 'static>(
         selected: None,
         on_change: None,
         fit_content: false,
+        dialog_palette: false,
         div: div(),
     }
 }

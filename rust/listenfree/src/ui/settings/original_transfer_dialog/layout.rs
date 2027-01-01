@@ -162,9 +162,14 @@ impl TransferPalette {
         }
     }
 
+    /// Owner-approved system-blue selection color; the rest of the palette is unchanged.
+    const fn checkbox_blue_rgb(self) -> u32 {
+        if self.is_dark { 0x0a84ff } else { 0x007aff }
+    }
+
     pub const fn checkbox_bg_rgba(self, checked: bool) -> u32 {
         let rgb = if checked {
-            self.accent_rgb
+            self.checkbox_blue_rgb()
         } else {
             self.checkbox_unchecked_bg_rgb
         };
@@ -173,7 +178,7 @@ impl TransferPalette {
 
     pub const fn checkbox_border_rgb(self, checked: bool, focused: bool) -> u32 {
         if focused || checked {
-            self.accent_rgb
+            self.checkbox_blue_rgb()
         } else {
             self.checkbox_unchecked_border_rgb
         }

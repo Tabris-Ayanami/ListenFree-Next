@@ -48,6 +48,7 @@ pub struct Modal {
     div: Stateful<Div>,
     on_exit: Option<Rc<OnExitHandler>>,
     corner_radius: Option<Pixels>,
+    alert: bool,
 }
 
 impl Modal {
@@ -56,12 +57,15 @@ impl Modal {
             div: div().id("modal-fg"),
             on_exit: None,
             corner_radius: None,
+            alert: false,
         }
     }
 
     /// Preserve caller-specific original dialog geometry without changing
     /// the shared optical surface or any other modal's default.
     pub fn corner_radius(mut self,radius:Pixels)->Self{self.corner_radius=Some(radius);self}
+
+    pub fn alert(mut self) -> Self { self.alert = true; self }
 
     pub fn on_exit(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_exit = Some(Rc::new(handler));
@@ -86,6 +90,7 @@ impl RenderOnce for Modal {
         let theme = cx.global::<Theme>();
         let mut size = window.viewport_size();
 
+        let dark = super::alert::dark(theme);
         let rounding = px(theme.radius_md);
         let shadow_size = APP_SHADOW_SIZE;
 
@@ -116,7 +121,7 @@ impl RenderOnce for Modal {
                 // A dim, input-blocking scrim leaves the scene available for
                 // the *sheet's* regional optical capture. Do not Gaussian-blur
                 // the entire window before sampling the glass again.
-                .bg(theme.modal_overlay_bg)
+                .bg(if self.alert { super::alert::scrim(dark) } else {theme.modal_overlay_bg})
                 .id("modal-bg")
                 .map(|div| match decorations {
                     Decorations::Server => div,
@@ -144,13 +149,13 @@ impl RenderOnce for Modal {
                         .shadow_lg()
                         .border_color(crate::glass::rim_border(dark))
                         .border_1()
-                        .rounded(self.corner_radius.unwrap_or(px(22.0)))
+                        .rounded(self.corner_radius.unwrap_or(px(if self.alert {super::alert::RADIUS} else {22.0})))
                         .backdrop_filter(Material::Sheet.filters())
-                        .bg(Material::Sheet.tint_color(theme.elevated_background))
+                        .bg(if self.alert {super::alert::surface(dark)} else {Material::Sheet.tint_color(theme.elevated_background)})
                         // A bright custom canvas can project dark inherited
                         // text even in the dark app theme. The independent
                         // sheet palette and text must agree in both directions.
-                        .text_color(theme.text)
+                        .text_color(if self.alert {super::alert::primary(dark)} else {theme.text})
                         .flex_col()
                         .on_any_mouse_down(|_, _, cx| {
                             cx.stop_propagation();

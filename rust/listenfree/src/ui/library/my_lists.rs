@@ -1683,7 +1683,7 @@ impl MyListsView {
     }
 
     fn render_name_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use meliora_ui_core::glass;
+        use meliora_ui_core::{glass, components::alert};
 
         let Some(popup) = self.name_popup.as_mut() else {
             return div().into_any_element();
@@ -1710,7 +1710,7 @@ impl MyListsView {
 
         // The modal sheet is an independent base-theme surface, not the
         // bright/dark palette projected onto the surrounding music canvas.
-        let sheet_theme = cx.global::<Theme>().clone();
+        let sheet_theme = alert::dialog_theme(cx);
         let dark = {
             let bg = sheet_theme.background_primary;
             0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue < 0.5
@@ -1725,11 +1725,6 @@ impl MyListsView {
         let valid_name = valid_name && !self.name_saving;
         let weak_exit = cx.entity().downgrade();
 
-        let divider = if dark {
-            rgba(0xffffff_1a)
-        } else {
-            rgba(0x000000_12)
-        };
         let pill_bg = glass::pill_tint(dark, false);
         let pill_hover = glass::pill_hover_tint(dark, false);
         let pill_active = glass::pill_tint(dark, true);
@@ -1744,20 +1739,9 @@ impl MyListsView {
         } else {
             pill_border
         };
-        let primary_bg = sheet_theme
-            .button_primary
-            .opacity(if dark { 0.80 } else { 0.90 });
-        let primary_hover = sheet_theme
-            .button_primary_hover
-            .opacity(if dark { 0.90 } else { 0.96 });
-        let primary_active = sheet_theme.button_primary_active;
-        let primary_border = if dark {
-            rgba(0xffffff_48)
-        } else {
-            rgba(0xffffff_9e)
-        };
 
-        modal()
+
+        modal().alert()
             .on_exit(move |_, cx| {
                 if let Some(entity) = weak_exit.upgrade() {
                     entity.update(cx, |this, cx| this.close_name_popup(cx));
@@ -1765,22 +1749,22 @@ impl MyListsView {
             })
             .child(
                 div()
-                    .w(px(380.0))
+                    .w(px((window.viewport_size().width.as_f32()-32.0).clamp(180.0,360.0)))
                     .max_w_full()
                     .flex()
                     .flex_col()
                     .child(
                         div()
                             .px(px(22.0))
-                            .pt(px(20.0))
+                            .pt(px(24.0))
                             .pb(px(14.0))
-                            .flex()
+                            .relative().flex().flex_col()
                             .items_center()
-                            .justify_between()
                             .gap(px(10.0))
+                            .child(alert::badge(crate::ui::components::icons::PLAYLIST_ADD, alert::blue(dark), dark, 44.0))
                             .child(
                                 div()
-                                    .text_size(px(17.0))
+                                    .text_size(px(alert::TITLE_SIZE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(sheet_theme.text)
                                     .child(popup_title),
@@ -1788,6 +1772,7 @@ impl MyListsView {
                             .child(
                                 div()
                                     .id("my-lists-name-close")
+                                    .absolute().top(px(18.0)).right(px(20.0))
                                     .size(px(26.0))
                                     .rounded_full()
                                     .flex()
@@ -1810,12 +1795,12 @@ impl MyListsView {
                             ),
                     )
                     .child(
-                        div().px(px(22.0)).pb(px(18.0)).child(
+                        div().px(px(22.0)).pb(px(8.0)).flex().flex_col().gap(px(6.0)).child(div().text_size(px(12.0)).text_color(alert::secondary(dark)).child(if cx.global::<meliora_settings::SettingsGlobal>().model.read(cx).interface.language.starts_with("zh") {"歌单名称"} else {"Playlist name"})).child(
                             div()
                                 .id("my-lists-name-field")
                                 .track_focus(&focus_handle)
                                 .w_full()
-                                .h(px(38.0))
+                                .h(px(44.0))
                                 .px(px(12.0))
                                 .rounded(px(12.0))
                                 .bg(input_bg)
@@ -1833,57 +1818,23 @@ impl MyListsView {
                         div()
                             .px(px(22.0))
                             .py(px(14.0))
-                            .border_t_1()
-                            .border_color(divider)
                             .flex()
                             .items_center()
                             .justify_end()
                             .gap(px(10.0))
                             .child(
-                                div()
-                                    .id("my-lists-name-cancel")
-                                    .h(px(32.0))
-                                    .px(px(16.0))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                alert::button_style(div().id("my-lists-name-cancel").flex_1(),dark,alert::ButtonTone::Neutral,false)
                                     .cursor_pointer()
-                                    .bg(pill_bg)
-                                    .border_1()
-                                    .border_color(pill_border)
-                                    .shadow(vec![glass::pill_shadow(dark)])
-                                    .hover(move |s| s.bg(pill_hover))
-                                    .active(move |s| s.bg(pill_active))
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(sheet_theme.text)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_name_popup(cx);
                                     }))
                                     .child(tr!("CANCEL")),
                             )
                             .child(
-                                div()
-                                    .id("my-lists-name-save")
-                                    .h(px(32.0))
-                                    .px(px(18.0))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(primary_bg)
-                                    .border_1()
-                                    .border_color(primary_border)
-                                    .shadow(vec![glass::pill_shadow(dark)])
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(sheet_theme.button_primary_text)
+                                alert::button_style(div().id("my-lists-name-save").flex_1(),dark,alert::ButtonTone::Primary,false)
                                     .when(!valid_name, |b| b.opacity(0.42).cursor_default())
                                     .when(valid_name, |b| {
                                         b.cursor_pointer()
-                                            .hover(move |s| s.bg(primary_hover))
-                                            .active(move |s| s.bg(primary_active))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.submit_name_popup(cx);
                                             }))

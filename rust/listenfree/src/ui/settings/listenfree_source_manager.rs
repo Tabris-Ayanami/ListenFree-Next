@@ -48,6 +48,7 @@ pub mod model;
 #[cfg(test)]
 mod tests;
 
+use meliora_ui_core::components::alert;
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
@@ -687,12 +688,12 @@ impl ListenFreeSourceManager {
             .relative()
             .w_full()
             .h(px(layout::ROW_HEIGHT))
-            .rounded(px(12.0))
+            .rounded(px(16.0))
             .bg(if is_active {
                 if dark {
-                    rgba(0xffffff_1e)
+                    rgba(0x99baff22)
                 } else {
-                    rgba(0xffffff_c6)
+                    rgba(0x667fe51c)
                 }
             } else {
                 rgba(row_bg_rgba)
@@ -795,7 +796,7 @@ impl ListenFreeSourceManager {
                             .when(checked, |d| {
                                 d.child(
                                     meliora_ui_core::components::icons::icon(
-                                        meliora_ui_core::components::icons::CHECK,
+                                        meliora_ui_core::components::icons::CHECK_BOLD,
                                     )
                                     .size(px(12.0))
                                     .text_color(rgb(palette.check_glyph_rgb)),
@@ -1198,11 +1199,7 @@ impl ListenFreeSourceManager {
                     .h(px(dlg.list_surface.height))
                     .p(px(layout::LIST_INNER_MARGIN - layout::LIST_SURFACE_BORDER_WIDTH))
                     .rounded(px(16.0))
-                    .bg(if dark {
-                        rgba(0x10161e_58)
-                    } else {
-                        rgba(0xffffff_68)
-                    })
+                    .bg(alert::inset(dark))
                     .border_1()
                     .border_color(if dark {
                         rgba(0xffffff_1c)
@@ -1462,11 +1459,11 @@ impl Render for ListenFreeSourceManager {
             .flex_shrink_0()
             .w(px(scaled_w))
             .h(px(scaled_h))
-            .rounded(px(24.0))
+            .rounded(px(alert::RADIUS))
             .overflow_hidden()
             // Shared GPU glass; dense controls retain a protective palette tint.
             .backdrop_filter(meliora_ui_core::glass::Material::Sheet.filters())
-            .bg(meliora_ui_core::glass::Material::Sheet.tint(palette.card_opaque_rgba()))
+            .bg(alert::surface(self.model.snapshot().theme.is_dark()))
             .border_1()
             .border_color(meliora_ui_core::glass::rim_border(self.model.snapshot().theme.is_dark()))
             .shadow_lg()
@@ -1528,7 +1525,7 @@ impl Render for ListenFreeSourceManager {
                     .w(px(vw))
                     .h(px(vh))
                     .rounded(px(overlay_radius))
-                    .bg(rgba(palette.scrim_rgba))
+                    .bg(alert::scrim(self.model.snapshot().theme.is_dark()))
                     .opacity(frame.dialog.opacity)
                     .flex()
                     .items_center()

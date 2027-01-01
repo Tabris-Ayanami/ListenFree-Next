@@ -386,18 +386,19 @@ fn l(z:bool,a:&'static str,b:&'static str)->&'static str{if z{a}else{b}}
 impl Render for DuplicateAnalysis{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         if !self.open{return div().into_any_element();}
-        let z=chinese(cx);let theme=cx.global::<Theme>().clone();let dark=is_dark_theme(&theme);let p=SettingsShellPalette::for_theme(dark);
+        let z=chinese(cx);let theme=meliora_ui_core::canvas_background::accent_theme(cx).clone();let dark=is_dark_theme(&theme);let p=SettingsShellPalette::for_theme(dark);
         self.report.update(cx,|report,_|report.set_style_colors(p.canvas_selected_rgba,Some(palette::IntoColor::into_color(gpui::rgb(p.canvas_text_rgb)))));
         if self.focus_pending{self.focus_pending=false;self.report.read(cx).focus_handle().focus(window,cx);}
         let weak=cx.weak_entity();
         let options=!self.busy&&self.groups>0;
         let report_height=(window.viewport_size().height.as_f32()-if options{332.}else{245.}).clamp(80.,200.);
-        modal().corner_radius(px(24.0)).on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.dismiss(cx));})
+        modal().alert().on_exit(move|_,cx|{let _=weak.update(cx,|this,cx|this.dismiss(cx));})
             .child(div().id("duplicateAnalysisDialog").w(px(460.)).max_w_full().p(px(24.)).flex().flex_col().gap(px(12.))
-                .child(div().text_center().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"重复歌曲分析","Duplicate track analysis")))
-                .child(div().text_center().text_size(px(12.)).text_color(theme.text_secondary).child(if self.busy{l(z,"正在处理，请稍候…","Processing, please wait…")}else{l(z,"完整内容一致的文件才会列入结果。删除操作将重复文件移入回收站。","Only byte-identical files are listed. Deletion moves duplicates to the Recycle Bin.")}))
+                .child(div().w_full().flex().justify_center().child(meliora_ui_core::components::alert::badge(crate::ui::components::icons::DISC,meliora_ui_core::components::alert::blue(dark),dark,44.0)))
+                .child(div().text_center().text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).child(l(z,"重复歌曲分析","Duplicate track analysis")))
+                .child(div().text_center().text_size(px(13.)).line_height(px(19.0)).text_color(theme.text_secondary).child(if self.busy{l(z,"正在处理，请稍候…","Processing, please wait…")}else{l(z,"完整内容一致的文件才会列入结果。删除操作将重复文件移入回收站。","Only byte-identical files are listed. Deletion moves duplicates to the Recycle Bin.")}))
                 .when(options,|d|d.child(div().flex().flex_col().gap(px(8.)).children([false,true].into_iter().map(|recycle|{
-                    let selected=self.recycle==recycle;let enabled=!recycle||cfg!(windows);let accent=theme.button_primary;
+                    let selected=self.recycle==recycle;let enabled=!recycle||cfg!(windows);let accent=meliora_ui_core::components::alert::blue(dark);
                     div().id(if recycle{"duplicate-recycle-option"}else{"duplicate-index-option"}).w_full().h(px(42.)).rounded(px(14.)).border_1()
                         .border_color(if selected{accent.opacity(0.85)}else{if dark{gpui::rgba(0xffffff_1e)}else{gpui::rgba(0x1c2630_14)}})
                         .bg(if selected{accent.opacity(if dark{0.20}else{0.14})}else{if dark{gpui::rgba(0xffffff_0e)}else{gpui::rgba(0xffffff_66)}})
@@ -411,9 +412,9 @@ impl Render for DuplicateAnalysis{
                 }))))
                 .child(div().w_full().h(px(report_height)).border_1().rounded(px(14.)).border_color(if dark{gpui::rgba(0xffffff_1a)}else{gpui::rgba(0x1c2630_14)}).bg(if dark{gpui::rgba(0x10161e_54)}else{gpui::rgba(0xffffff_68)}).p(px(10.)).text_size(px(12.)).child(self.report.clone()))
                 .child(div().flex().justify_center().gap(px(10.))
-                    .child(button().style(ButtonStyle::Regular).intent(ButtonIntent::Secondary).id("duplicate-cancel").child(l(z,"取消","Cancel"))
+                    .child(meliora_ui_core::components::alert::button_style(div().id("duplicate-cancel").flex_1(),dark,meliora_ui_core::components::alert::ButtonTone::Neutral,false).cursor_pointer().child(l(z,"取消","Cancel"))
                         .on_click(cx.listener(|this,_,_,cx|this.dismiss(cx))))
-                    .child(button().style(ButtonStyle::Regular).id("duplicate-complete")
+                    .child(meliora_ui_core::components::alert::button_style(div().id("duplicate-complete").flex_1(),dark,if options&&self.recycle {meliora_ui_core::components::alert::ButtonTone::Danger}else{meliora_ui_core::components::alert::ButtonTone::Primary},false).cursor_pointer()
                         .child(if self.busy{if self.cancel.load(Ordering::Acquire){l(z,"正在取消…","Cancelling…")}else{l(z,"取消处理","Cancel processing")}}else if options{l(z,"合并","Merge")}else{l(z,"完成","Done")})
                         .on_click(cx.listener(|this,_,_,cx|{if this.busy{this.cancel.store(true,Ordering::Release);cx.notify();}else if this.groups>0{this.begin_merge(cx);}else{this.dismiss(cx);}})))))
             .into_any_element()

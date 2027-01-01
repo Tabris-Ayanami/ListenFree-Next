@@ -87,6 +87,8 @@ fn apply_palette_accents(theme: &mut Theme, palette: CoverPalette, dark: bool) {
     theme.slider_foreground = accent;
     theme.playback_button_toggled = accent;
     theme.text_link = accent;
+    theme.text_input_selection=Rgba::new(accent.red,accent.green,accent.blue,if dark {0.28} else {0.18});
+    theme.text_highlight_background=Rgba::new(accent.red,accent.green,accent.blue,if dark {0.19} else {0.12});
     theme.liked_song = accent;
     theme.eq_curve = accent;
     theme.eq_curve_fill = Rgba::new(accent.red, accent.green, accent.blue, if dark { 0.20 } else { 0.16 });
@@ -156,6 +158,8 @@ fn apply_monochrome_accents(theme: &mut Theme, dark: bool) {
     theme.slider_foreground = accent;
     theme.playback_button_toggled = accent;
     theme.text_link = accent;
+    theme.text_input_selection=Rgba::new(accent.red,accent.green,accent.blue,if dark {0.28} else {0.18});
+    theme.text_highlight_background=Rgba::new(accent.red,accent.green,accent.blue,if dark {0.19} else {0.12});
     theme.liked_song = accent;
     theme.eq_curve = accent;
     theme.eq_curve_fill = Rgba::new(accent.red, accent.green, accent.blue, if dark { 0.16 } else { 0.12 });
@@ -186,7 +190,7 @@ pub fn theme_accent(cx: &App, dark: bool) -> Rgba {
     {
         return if dark { p.accent_dark } else { p.accent_light };
     }
-    rgb(if dark { 0xc8caff } else { 0x4f46e5 }).into()
+    rgb(if dark { 0xf4f6f8 } else { 0x181c22 }).into()
 }
 
 /// Current cover-derived Oklch palette (shared by Now Playing, lyrics glow,
@@ -232,18 +236,21 @@ fn build_state(
             apply_palette_accents(&mut t, pal, spec.theme_dark);
             Some(t)
         }
-        (None, None, false) => None,
+        (None, None, false) => {
+            let mut t=base.clone();
+            apply_monochrome_accents(&mut t,spec.theme_dark);
+            Some(t)
+        },
     };
     let accented_base = if monochrome {
         let mut t = base.clone();
         apply_monochrome_accents(&mut t, spec.theme_dark);
         Some(t)
     } else {
-        track_or_canvas.map(|pal| {
-            let mut t = base.clone();
-            apply_palette_accents(&mut t, pal, spec.theme_dark);
-            t
-        })
+        let mut t=base.clone();
+        if let Some(pal)=track_or_canvas {apply_palette_accents(&mut t,pal,spec.theme_dark);}
+        else {apply_monochrome_accents(&mut t,spec.theme_dark);}
+        Some(t)
     };
     CanvasBackground {
         spec,
@@ -436,7 +443,7 @@ fn glass_projection_with_palette(
     let dark = spec.theme_dark;
     let accent = palette
         .map(|p| if dark { p.accent_dark } else { p.accent_light })
-        .unwrap_or_else(|| rgb(if dark { 0xc8caff } else { 0x4f46e5 }).into());
+        .unwrap_or_else(|| rgb(if dark { 0xf4f6f8 } else { 0x181c22 }).into());
     let mut glass = base.clone();
     glass.background_primary = rgb(if dark { 0x1e242c } else { 0xf8fafc }).into();
     glass.background_secondary = rgb(if dark { 0x141921 } else { 0xffffff }).into();
@@ -455,7 +462,7 @@ fn glass_projection_with_palette(
         apply_monochrome_accents(&mut glass, dark);
     } else if let Some(p) = palette {
         apply_palette_accents(&mut glass, p, dark);
-    }
+    } else { apply_monochrome_accents(&mut glass,dark); }
     glass.nav_button_hover = if dark { rgba(0xffffff16) } else { rgba(0x16222e12) };
     glass.nav_button_active = if dark { rgba(0xffffff2a) } else { rgba(0xffffffd8) };
     glass.nav_button_active_border = if dark { rgba(0xffffff34) } else { rgba(0x16222e1e) };
@@ -524,7 +531,7 @@ fn project(base: &Theme, spec: Spec, pixel: u32, palette: Option<CoverPalette>) 
     let dark = canvas_dark(pixel);
     let accent = palette
         .map(|p| if dark { p.accent_dark } else { p.accent_light })
-        .unwrap_or_else(|| rgb(if dark { 0xd1d2ff } else { 0x3730a3 }).into());
+        .unwrap_or_else(|| rgb(if dark { 0xf4f6f8 } else { 0x181c22 }).into());
     // Original AppTheme bits. All canvas backgrounds stay transparent over the
     // real shared root layer, not duplicate opaque colored quads per page.
     t.background_primary = rgba(0x00000000);
@@ -548,7 +555,7 @@ fn project(base: &Theme, spec: Spec, pixel: u32, palette: Option<CoverPalette>) 
         apply_monochrome_accents(&mut t, dark);
     } else if let Some(p) = palette {
         apply_palette_accents(&mut t, p, dark);
-    }
+    } else { apply_monochrome_accents(&mut t,dark); }
     t.text_disabled = if dark {
         rgba(0xd4dce57a)
     } else {
@@ -884,6 +891,25 @@ mod tests {
         assert!(!canvas_dark(composite_media(0xefdfcf, 0, false)));
     }
 
+    #[test]
+    fn coverless_accent_is_neutral_and_real_cover_replaces_it() {
+        for dark in [false,true] {
+            let base=if dark {Theme::default()}else{Theme::light()};
+            let spec=Spec{mode:BackgroundMode::AutoCover,color:0,mask:0,theme_dark:dark,reduced:false,control_accent:ControlAccentStyle::ThemeAccent};
+            let empty=build_state(&base,spec,None,None,None);
+            let neutral=empty.accented_base.unwrap();
+            for color in [base.button_primary,neutral.button_primary,neutral.slider_foreground] {
+                assert!((color.red-color.blue).abs()<0.07);
+            }
+            let orange=cover_palette_from_rgb(0xe85d26);
+            let green=cover_palette_from_rgb(0x16a34a);
+            let a=build_state(&base,spec,None,None,Some(orange)).accented_base.unwrap();
+            let b=build_state(&base,spec,None,None,Some(green)).accented_base.unwrap();
+            assert!(a.button_primary.red>a.button_primary.blue*1.25);
+            assert!(b.button_primary.green>b.button_primary.red*1.15);
+            assert_ne!(a.button_primary,b.button_primary);
+        }
+    }
     #[test]
     fn palette_replaces_fixed_purple_on_primary_buttons_and_sliders() {
         let base_dark = Theme::default();

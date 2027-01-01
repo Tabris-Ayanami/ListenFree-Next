@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-use crate::ui::design::{ICON_LG, ICON_SM};
+use crate::ui::design::ICON_SM;
+use meliora_ui_core::components::alert;
 use gpui::{
     Anchor, App, AppContext, ColorExt, Context, ElementId, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, Rgba, StatefulInteractiveElement, Styled, Window, anchored, deferred,
@@ -388,7 +389,7 @@ impl Render for ToastLayer {
         };
 
         let mut any_animating = false;
-        let mut column = div().flex().flex_col().gap(px(8.0)).w(px(TOAST_WIDTH_PX));
+        let mut column = div().flex().flex_col().gap(px(8.0)).w(px(TOAST_WIDTH_PX.min((viewport.width.as_f32()-32.0).max(100.0))));
         for toast in &self.toasts {
             let (offset_x, opacity, animating, _) =
                 toast.motion_state(now, reduced_motion, enter_ms, exit_ms);
@@ -424,11 +425,8 @@ impl Render for ToastLayer {
     }
 }
 
-/// 一条 toast 会用的四个主题色，按严重级别解析。
+/// Severity accent; notification surface and type stay neutral.
 struct ToastColors {
-    background: Rgba,
-    border: Rgba,
-    text: Rgba,
     /// 自动消失进度条的颜色。
     track: Rgba,
 }
@@ -436,27 +434,15 @@ struct ToastColors {
 fn toast_colors(theme: &Theme, severity: Severity) -> ToastColors {
     match severity {
         Severity::Info => ToastColors {
-            background: theme.toast_info_background,
-            border: theme.toast_info_border,
-            text: theme.toast_info_text,
             track: theme.toast_info_track,
         },
         Severity::Success => ToastColors {
-            background: theme.toast_success_background,
-            border: theme.toast_success_border,
-            text: theme.toast_success_text,
             track: theme.toast_success_track,
         },
         Severity::Warning => ToastColors {
-            background: theme.toast_warning_background,
-            border: theme.toast_warning_border,
-            text: theme.toast_warning_text,
             track: theme.toast_warning_track,
         },
         Severity::Error => ToastColors {
-            background: theme.toast_error_background,
-            border: theme.toast_error_border,
-            text: theme.toast_error_text,
             track: theme.toast_error_track,
         },
     }
@@ -510,22 +496,12 @@ fn render_toast(
     let main_row = div()
         .flex()
         .items_center()
-        .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(12.0))
-        .gap(px(10.0))
+        .px(px(14.0))
+        .pt(px(13.0))
+        .pb(px(15.0))
+        .gap(px(12.0))
         .child(
-            div()
-                .size(px(26.0))
-                .rounded_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(colors.track.opacity(if dark { 0.22 } else { 0.16 }))
-                .border_1()
-                .border_color(colors.border.opacity(0.45))
-                .child(icon(icon_path).size(ICON_LG).text_color(colors.track)),
+            alert::badge(icon_path, colors.track, dark, 36.0),
         )
         .child(
             div()
@@ -538,7 +514,8 @@ fn render_toast(
                 .child(
                     div()
                         .flex_shrink(1.0)
-                        .text_sm()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
                         .overflow_hidden()
                         .child(toast.message.clone()),
                 )
@@ -572,12 +549,12 @@ fn render_toast(
         .opacity(opacity)
         .w_full()
         .occlude()
-        .rounded(px(14.0))
+        .rounded(px(21.0))
         .backdrop_filter(Material::Popover.filters())
-        .bg(colors.background.opacity(if dark { 0.88 } else { 0.93 }))
+        .bg(alert::surface(dark))
         .border_1()
         .border_color(glass::rim_border(dark))
-        .text_color(colors.text)
+        .text_color(alert::primary(dark))
         .overflow_hidden()
         .shadow(vec![glass::contact_shadow(dark)])
         .flex()
@@ -592,8 +569,8 @@ fn render_toast(
                     .absolute()
                     .left(px(12.0))
                     .right(px(12.0))
-                    .bottom(px(3.5))
-                    .h(px(2.5))
+                    .bottom(px(5.0))
+                    .h(px(2.0))
                     .rounded_full()
                     .overflow_hidden()
                     .bg(colors.track.opacity(if dark { 0.22 } else { 0.16 }))

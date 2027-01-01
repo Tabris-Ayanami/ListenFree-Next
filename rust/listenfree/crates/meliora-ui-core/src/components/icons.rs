@@ -90,6 +90,7 @@ pub const SIDEBAR: &str = "!bundled:icons/layout-sidebar.svg";
 pub const SIDEBAR_INACTIVE: &str = "!bundled:icons/layout-sidebar-inactive.svg";
 pub const SEARCH: &str = "!bundled:icons/search.svg";
 pub const CHECK: &str = "!bundled:icons/check.svg";
+pub const CHECK_BOLD: &str = "!bundled:icons/check-bold.svg";
 pub const LOCK: &str = "!bundled:icons/lock.svg";
 pub const BOOKS: &str = "!bundled:icons/books.svg";
 pub const ALERT_CIRCLE: &str = "!bundled:icons/alert-circle.svg";

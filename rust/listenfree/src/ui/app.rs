@@ -1593,6 +1593,7 @@ pub fn run() -> anyhow::Result<()> {
         super::keymap::load_default_keymap(cx);
 
         cx.set_global(modal::ModalActive::default());
+        cx.set_prompt_builder(meliora_ui_core::components::alert::prompt_renderer);
         super::settings::shortcut_host::install(cx);
 
         let settings_model = cx.global::<SettingsGlobal>().model.clone();

@@ -1,17 +1,17 @@
 use gpui::{
-    AnyElement, App, ClickEvent, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, rgba,
+    AnyElement, App, ClickEvent, ColorExt, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 
 use crate::{
     components::{
-        button::{ButtonIntent, ButtonSize, ButtonStyle, button},
+        button::ButtonIntent,
         checkbox::checkbox,
         icons::{ALERT_CIRCLE, FOLDER_X, icon},
-        modal,
+        modal, alert,
     },
-    design::{ICON_LG, ICON_MD, ICON_XL},
+    design::{ICON_LG, ICON_MD},
     theme::Theme,
 };
 
@@ -30,21 +30,6 @@ pub enum Severity {
 }
 
 impl Severity {
-    fn circle_colors(self, theme: &Theme) -> (Rgba, Rgba, Rgba) {
-        match self {
-            Severity::Warning => (
-                theme.callout_background,
-                theme.callout_border,
-                theme.callout_text,
-            ),
-            Severity::Danger => (
-                theme.button_danger_active,
-                theme.button_danger_border,
-                theme.button_danger_text,
-            ),
-        }
-    }
-
     fn default_icon(self) -> &'static str {
         match self {
             Severity::Warning | Severity::Danger => ALERT_CIRCLE,
@@ -240,62 +225,27 @@ impl ActionDialog {
     }
 }
 
-fn render_action(action: ActionDialogAction) -> impl IntoElement {
-    let ActionDialogAction {
-        id,
-        icon: icon_path,
-        title,
-        subtitle,
-        intent,
-        on_click,
-    } = action;
-
-    button()
-        .id(id)
-        .style(ButtonStyle::Regular)
-        .size(ButtonSize::Large)
-        .intent(intent)
-        .w_full()
-        .py(px(10.0))
-        .px(px(16.0))
-        .rounded(px(10.0))
-        .shadow_sm()
-        .overflow_x_hidden()
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .overflow_x_hidden()
-                .gap(px(12.0))
-                .child(icon(icon_path).size(ICON_LG).flex_shrink_0())
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .overflow_x_hidden()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                        .when_some(subtitle, |this, subtitle| {
-                            this.child(
-                                div()
-                                    .overflow_x_hidden()
-                                    .text_xs()
-                                    .opacity(0.7)
-                                    .child(subtitle),
-                            )
-                        }),
-                ),
-        )
-        .on_click(move |event, window, cx| on_click(event, window, cx))
+fn render_action(action: ActionDialogAction, dark: bool) -> impl IntoElement {
+    let ActionDialogAction { id, icon: icon_path, title, subtitle, intent, on_click } = action;
+    let accent=match intent {
+        ButtonIntent::Danger|ButtonIntent::Warning=>alert::ButtonTone::Danger,
+        ButtonIntent::Primary=>alert::ButtonTone::Primary,
+        ButtonIntent::Secondary=>alert::ButtonTone::Neutral,
+    };
+    alert::button_style(div().id(id).w_full().py(px(10.0)),dark,accent,false)
+        .rounded(px(16.0)).cursor_pointer()
+        .child(div().w_full().flex().items_center().gap(px(12.0))
+            .child(icon(icon_path).size(ICON_LG).flex_shrink_0().text_color(alert::button_colors(accent,dark).1))
+            .child(div().flex().flex_col().flex_1().min_w_0().gap(px(4.0))
+                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .when_some(subtitle, |d,label|d.child(div().text_size(px(12.0))
+                    .font_weight(FontWeight::NORMAL).opacity(0.85).child(label)))))
+        .on_click(move |event,window,cx|on_click(event,window,cx))
 }
 
 fn render_details(details: ActionDialogDetails, theme: &Theme) -> impl IntoElement {
     let ActionDialogDetails { item_icon, items } = details;
+    let dark=alert::dark(theme);
 
     div().flex().flex_col().gap(px(6.0)).child(
         div()
@@ -306,10 +256,8 @@ fn render_details(details: ActionDialogDetails, theme: &Theme) -> impl IntoEleme
             // 提示（dropdown 弹层同款形态：带 id + max_h + overflow_y_scroll，
             // gpui 自管滚动 offset，RenderOnce 无句柄也能滚）。
             .overflow_y_scroll()
-            .rounded(px(theme.radius_md))
-            .bg(rgba(0x00000033))
-            .border_1()
-            .border_color(rgba(0xFFFFFF0A))
+            .rounded(px(14.0))
+            .bg(alert::inset(dark))
             .p(px(8.0))
             .flex()
             .flex_col()
@@ -340,17 +288,20 @@ fn render_details(details: ActionDialogDetails, theme: &Theme) -> impl IntoEleme
 impl RenderOnce for ActionDialog {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        let (circle_bg, circle_border, icon_color) = self.severity.circle_colors(theme);
+        let dark = alert::dark(theme);
+        let icon_color = match self.severity { Severity::Warning => alert::warning_color(dark), Severity::Danger => alert::danger_color(dark) };
         let resolved_icon = self.severity.default_icon();
 
         let has_actions = !self.actions.is_empty();
         let show_divider = self.details.is_some() && has_actions;
 
-        let dialog = modal::modal();
+        let dialog = modal::modal().alert();
 
         dialog.child(
             div()
-                .w(px(520.0))
+                .w(px((_window.viewport_size().width.as_f32()-32.0).clamp(180.0,440.0)))
+                .max_h(_window.viewport_size().height-px(24.0))
+                .id("action-alert-scroll").overflow_y_scroll()
                 .p(px(26.0))
                 .max_w_full()
                 .flex()
@@ -363,24 +314,14 @@ impl RenderOnce for ActionDialog {
                         .items_center()
                         .gap(px(14.0))
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(64.0))
-                                .rounded_full()
-                                .bg(circle_bg)
-                                .border_1()
-                                .border_color(circle_border)
-                                .shadow_md()
-                                .child(icon(resolved_icon).size(ICON_XL).text_color(icon_color)),
+                            alert::badge(resolved_icon,icon_color,dark,48.0),
                         )
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(19.0))
+                                .text_size(px(alert::TITLE_SIZE))
                                 .text_center()
-                                .font_weight(FontWeight::BOLD)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .line_height(px(26.0))
                                 .child(self.title),
                         ),
@@ -393,10 +334,10 @@ impl RenderOnce for ActionDialog {
                         .gap(px(14.0))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(px(alert::BODY_SIZE))
                                 .text_center()
                                 .line_height(px(20.0))
-                                .opacity(0.75)
+                                .text_color(alert::secondary(dark))
                                 .child(self.body),
                         )
                         .when_some(self.details, |this, details| {
@@ -417,7 +358,7 @@ impl RenderOnce for ActionDialog {
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
-                            .children(self.actions.into_iter().map(render_action)),
+                            .children(self.actions.into_iter().map(|a|render_action(a,dark))),
                     )
                 })
                 .when_some(self.footer, |this, footer| {
