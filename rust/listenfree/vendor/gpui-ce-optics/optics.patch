@@ -5484,7 +5484,7 @@ index ba71c34..200474b 100644
          }
      }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..89945cc 100644
+index 579ac8d..2a9bd27 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -6,10 +6,12 @@ cbuffer GlobalParams: register(b0) {
@@ -5960,9 +5960,9 @@ index 579ac8d..89945cc 100644
 +    float extent = min(continuous_corner_radius(r, half_size, smoothing) + 1.0, min(half_size.x, half_size.y));
 +    float2 side = float2(float(corner_id & 1u), float((corner_id >> 1u) & 1u));
 +    float2 uv = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
-+    float2 point = side * (global_viewport_size - extent) + uv * extent;
++    float2 vertex_position = side * (global_viewport_size - extent) + uv * extent;
 +    WindowMaskVertexOutput output;
-+    output.position = float4(point / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
++    output.position = float4(vertex_position / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 +    return output;
 +}
 +
