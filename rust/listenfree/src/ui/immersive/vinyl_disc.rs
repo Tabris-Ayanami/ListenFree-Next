@@ -16,14 +16,14 @@
 //!   heavy Gaussian `BoxShadow` passes that caused frame drops in Vinyl mode).
 use std::{
     f32::consts::{FRAC_PI_2, TAU},
-    path::PathBuf,
+    path::Path,
     sync::{Arc, LazyLock, Mutex},
     time::Instant,
 };
 
 use gpui::{
     AppContext, Bounds, Context, Corners, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Render, RenderImage, Rgba, Styled, StyledImage, TextRun, Window, canvas, div,
+    ParentElement, Render, RenderImage, Rgba, Styled, TextRun, Window, canvas, div,
     point, prelude::FluentBuilder, px, size,
 };
 use meliora_ui_core::components::{
@@ -505,7 +505,7 @@ pub(super) struct VinylDiscProps {
     pub cover_in_transition: bool,
     pub image_key: Option<ManagedImageKey>,
     pub image_gen: u64,
-    pub track_path: Option<PathBuf>,
+    pub track_path: Option<Arc<Path>>,
     pub dynamic_cover_frame: Option<Arc<RenderImage>>,
     pub halo_primary: Rgba,
     pub halo_secondary: Rgba,
@@ -545,13 +545,26 @@ impl PartialEq for VinylDiscProps {
     }
 }
 
+impl VinylDiscProps {
+    /// Only a different cover owner or video frame invalidates the old paint
+    /// range. A second animation tick using the same frame may stay isolated
+    /// in the regular view cache.
+    fn requires_fresh_paint(&self, next: &Self) -> bool {
+        self.cover_in_transition != next.cover_in_transition
+            || match (&self.dynamic_cover_frame, &next.dynamic_cover_frame) {
+                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                (None, None) => false,
+                _ => true,
+            }
+    }
+}
+
 /// Isolated GPU-accelerated vinyl disc view so 60–120fps platter rotation only
 /// repaints 4 textured quads without triggering `ImmersiveView` root relayouts.
 pub(super) struct VinylDiscView {
     props: VinylDiscProps,
     artwork_snapshot: CurrentArtwork,
     disc_motion: DiscMotion,
-    frame_scheduled: bool,
 }
 
 impl VinylDiscView {
@@ -560,11 +573,13 @@ impl VinylDiscView {
             props: VinylDiscProps::default(),
             artwork_snapshot,
             disc_motion: DiscMotion::default(),
-            frame_scheduled: false,
         })
     }
 
-    pub(super) fn sync_props(&mut self, next: VinylDiscProps, cx: &mut Context<Self>) {
+    /// Return whether a cover handoff or new dynamic frame requires fresh
+    /// painting rather than replay of an old zero-opacity or retired atlas tile.
+    pub(super) fn sync_props(&mut self, next: VinylDiscProps, cx: &mut Context<Self>) -> bool {
+        let handoff = self.props.requires_fresh_paint(&next);
         if !next.active {
             self.disc_motion.reset();
         }
@@ -572,6 +587,7 @@ impl VinylDiscView {
             self.props = next;
             cx.notify();
         }
+        handoff
     }
 
     pub(super) fn reset_motion(&mut self) {
@@ -598,14 +614,11 @@ impl Render for VinylDiscView {
             .disc_motion
             .sample(Instant::now(), spin_enabled, self.props.playing)
             .unwrap_or((0.0, false));
-        if disc_animating && !self.frame_scheduled {
-            self.frame_scheduled = true;
-            cx.on_next_animation_frame(window, |this, _, cx| {
-                this.frame_scheduled = false;
-                if this.props.active && this.props.playing && !this.props.cover_in_transition {
-                    cx.notify();
-                }
-            });
+        if disc_animating {
+            // Always drive platter rotation independently of the video decoder
+            // and the static cover's paint result. GPUI coalesces this request
+            // with any dynamic-frame or other animation notification.
+            window.request_animation_frame();
         }
 
         let disc_cx = v.disc_cx;
@@ -674,11 +687,10 @@ impl Render for VinylDiscView {
                                 .overflow_hidden()
                                 .child(
                                     managed_image(("vinyl-np-art", self.props.image_gen), key.clone())
-                                        .fallback_frame(self.artwork_snapshot.for_current_track(
-                                            &key,
-                                            self.props.track_path.as_deref(),
-                                        ))
-                                        .capture_current(self.artwork_snapshot.clone())
+                                        .handoff_current(
+                                            self.artwork_snapshot.clone(),
+                                            self.props.track_path.clone(),
+                                        )
                                         .thumb_max(xlarge_bound)
                                         .size_full()
                                         .rounded_full()
@@ -700,10 +712,23 @@ impl Render for VinylDiscView {
                                     .rounded_full()
                                     .overflow_hidden()
                                     .child(
-                                        gpui::img(frame)
-                                            .size_full()
-                                            .rounded_full()
-                                            .object_fit(ObjectFit::Cover),
+                                        canvas(
+                                            |_, _, _| (),
+                                            move |bounds, _, window, _| {
+                                                let image_bounds = ObjectFit::Cover
+                                                    .get_bounds(bounds, frame.size(0));
+                                                let _ = window.paint_image_with_uv_rotation(
+                                                    bounds,
+                                                    image_bounds,
+                                                    Corners::all(px(cover_r)),
+                                                    frame.clone(),
+                                                    0,
+                                                    false,
+                                                    disc_angle,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
                                     ),
                             )
                         },
@@ -739,6 +764,24 @@ impl Render for VinylDiscView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_video_frame_changes_invalidate_vinyl_paint_cache() {
+        let frame = || Arc::new(RenderImage::new(smallvec![image::Frame::new(
+            image::RgbaImage::new(4, 4)
+        )]));
+        let static_cover = VinylDiscProps::default();
+        let mut first = static_cover.clone();
+        first.dynamic_cover_frame = Some(frame());
+        let mut second = first.clone();
+        second.dynamic_cover_frame = Some(frame());
+        assert!(static_cover.requires_fresh_paint(&first));
+        assert!(!first.requires_fresh_paint(&first.clone()));
+        assert!(first.requires_fresh_paint(&second));
+        assert!(second.requires_fresh_paint(&static_cover));
+        second.cover_in_transition = true;
+        assert!(first.requires_fresh_paint(&second));
+    }
 
     #[test]
     fn vinyl_procedural_textures_have_transparent_center_and_outer_ring() {

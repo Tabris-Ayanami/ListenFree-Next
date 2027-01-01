@@ -1976,10 +1976,71 @@ index 7c5aef6..e8189bd 100644
          &self,
          quads: &[Quad],
 diff --git a/crates/gpui_macos/src/shaders.metal b/crates/gpui_macos/src/shaders.metal
-index 155ceae..ced2163 100644
+index 155ceae..3289ff8 100644
 --- a/crates/gpui_macos/src/shaders.metal
 +++ b/crates/gpui_macos/src/shaders.metal
-@@ -618,10 +618,57 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
+@@ -27,7 +27,11 @@ float quarter_ellipse_sdf(float2 point, float2 radii);
+ float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_radii);
+ float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
+                Corners_ScaledPixels corner_radii);
+-float quad_sdf_impl(float2 center_to_point, float corner_radius);
++float quad_sdf_impl(float2 center_to_point, float corner_radius, float smoothing);
++float continuous_corner_smoothing(float radius, float2 half_size);
++float continuous_corner_radius(float radius, float2 half_size, float smoothing);
++float continuous_corner_sdf(float2 p, float2 radii, float smoothing);
++float continuous_corner_extent(float delta, float radius, float smoothing);
+ float gaussian(float x, float sigma);
+ float2 erf(float2 x);
+ float blur_along_x(float x, float y, float sigma, float corner,
+@@ -128,7 +132,9 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
+   const float antialias_threshold = 0.5;
+ 
+   // Radius of the nearest corner
+-  float corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
++  float nominal_radius = pick_corner_radius(center_to_point, quad.corner_radii);
++    float smoothing = continuous_corner_smoothing(nominal_radius, half_size);
++    float corner_radius = continuous_corner_radius(nominal_radius, half_size, smoothing);
+ 
+   // Width of the nearest borders
+   float2 border = float2(
+@@ -179,7 +185,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
+   }
+ 
+   // Signed distance of the point to the outside edge of the quad's border
+-  float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
++  float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius, smoothing);
+ 
+   // Approximate signed distance of the point to the inside edge of the quad's
+   // border. It is negative outside this edge (within the border), and
+@@ -202,7 +208,11 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
+     inner_sdf = -(outer_sdf + reduced_border.x);
+   } else {
+     float2 ellipse_radii = max(float2(0.0), float2(corner_radius) - reduced_border);
+-    inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
++    if (smoothing > 0.0 && ellipse_radii.x > 0.0 && ellipse_radii.y > 0.0) {
++            inner_sdf = -continuous_corner_sdf(corner_center_to_point, ellipse_radii, smoothing);
++        } else {
++            inner_sdf = quarter_ellipse_sdf(corner_center_to_point, max(ellipse_radii, float2(0.001, 0.001)));
++        }
+   }
+ 
+   // Negative when inside the border
+@@ -263,10 +273,10 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
+         // When corners are rounded, the dashes are laid out clockwise
+         // around the whole perimeter.
+ 
+-        float r_tr = quad.corner_radii.top_right;
+-        float r_br = quad.corner_radii.bottom_right;
+-        float r_bl = quad.corner_radii.bottom_left;
+-        float r_tl = quad.corner_radii.top_left;
++        float r_tr = continuous_corner_radius(quad.corner_radii.top_right, half_size, continuous_corner_smoothing(quad.corner_radii.top_right, half_size));
++        float r_br = continuous_corner_radius(quad.corner_radii.bottom_right, half_size, continuous_corner_smoothing(quad.corner_radii.bottom_right, half_size));
++        float r_bl = continuous_corner_radius(quad.corner_radii.bottom_left, half_size, continuous_corner_smoothing(quad.corner_radii.bottom_left, half_size));
++        float r_tl = continuous_corner_radius(quad.corner_radii.top_left, half_size, continuous_corner_smoothing(quad.corner_radii.top_left, half_size));
+ 
+         float w_t = quad.border_widths.top;
+         float w_r = quad.border_widths.right;
+@@ -618,10 +628,57 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
    }
  }
  
@@ -2037,7 +2098,7 @@ index 155ceae..ced2163 100644
    float4 clip_distance;
  };
  
-@@ -629,6 +676,9 @@ struct MonochromeSpriteFragmentInput {
+@@ -629,6 +686,9 @@ struct MonochromeSpriteFragmentInput {
    float4 position [[position]];
    float2 tile_position;
    float4 color [[flat]];
@@ -2047,7 +2108,7 @@ index 155ceae..ced2163 100644
    float4 clip_distance;
  };
  
-@@ -646,12 +696,22 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
+@@ -646,12 +706,22 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
        to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation, viewport_size);
    float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
                                                   sprite.content_mask.bounds, sprite.transformation);
@@ -2071,7 +2132,7 @@ index 155ceae..ced2163 100644
        {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
  }
  
-@@ -660,15 +720,23 @@ fragment float4 monochrome_sprite_fragment(
+@@ -660,15 +730,23 @@ fragment float4 monochrome_sprite_fragment(
      constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
      texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
    if (any(input.clip_distance < float4(0.0))) {
@@ -2099,7 +2160,7 @@ index 155ceae..ced2163 100644
    return color;
  }
  
-@@ -700,7 +768,22 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
+@@ -700,7 +778,22 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
        to_device_position(unit_vertex, sprite.bounds, viewport_size);
    float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
                                                   sprite.content_mask.bounds);
@@ -2123,7 +2184,7 @@ index 155ceae..ced2163 100644
    return PolychromeSpriteVertexOutput{
        device_position,
        tile_position,
-@@ -715,10 +798,42 @@ fragment float4 polychrome_sprite_fragment(
+@@ -715,10 +808,42 @@ fragment float4 polychrome_sprite_fragment(
    PolychromeSprite sprite = sprites[input.sprite_id];
    constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                            min_filter::linear);
@@ -2170,7 +2231,7 @@ index 155ceae..ced2163 100644
  
    float4 color = sample;
    if (sprite.grayscale) {
-@@ -727,7 +842,7 @@ fragment float4 polychrome_sprite_fragment(
+@@ -727,7 +852,7 @@ fragment float4 polychrome_sprite_fragment(
      color.g = grayscale;
      color.b = grayscale;
    }
@@ -2179,7 +2240,78 @@ index 155ceae..ced2163 100644
    return color;
  }
  
-@@ -1155,6 +1270,12 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
+@@ -1065,14 +1190,53 @@ float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
+     float2 half_size = float2(bounds.size.width, bounds.size.height) / 2.0;
+     float2 center = float2(bounds.origin.x, bounds.origin.y) + half_size;
+     float2 center_to_point = point - center;
+-    float corner_radius = pick_corner_radius(center_to_point, corner_radii);
++    float nominal_radius = pick_corner_radius(center_to_point, corner_radii);
++    float smoothing = continuous_corner_smoothing(nominal_radius, half_size);
++    float corner_radius = continuous_corner_radius(nominal_radius, half_size, smoothing);
+     float2 corner_to_point = fabs(center_to_point) - half_size;
+     float2 corner_center_to_point = corner_to_point + corner_radius;
+-    return quad_sdf_impl(corner_center_to_point, corner_radius);
++    return quad_sdf_impl(corner_center_to_point, corner_radius, smoothing);
+ }
+ 
+ // Implementation of quad signed distance field
+-float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
++// ListenFree continuous corner shape, shared by quads, image masks,
++// backdrop refraction and shadows. Preserve exact circles and capsules.
++float continuous_corner_smoothing(float radius, float2 half_size) {
++    if (radius <= 0.0) return 0.0;
++    return smoothstep(0.0, max(radius * 0.25, 0.001), min(half_size.x, half_size.y) - radius);
++}
++// Extend the continuous tangent region while preserving the size and the
++// neighboring corner budget; exact circles and semicircular capsule caps
++// keep their original radius.
++float continuous_corner_radius(float radius, float2 half_size, float smoothing) {
++    float room = max(0.0, min(half_size.x, half_size.y) - radius);
++    return radius + min(radius * 0.65, room * 0.75) * smoothing;
++}
++float continuous_corner_sdf(float2 p, float2 radii, float smoothing) {
++    float2 u = p / radii;
++    float2 u2 = u * u;
++    float2 field = mix(u2, u2 * u2, smoothing);
++    float2 gradient = mix(2.0 * u, 4.0 * u * u2, smoothing) / radii;
++    return max(-min(radii.x, radii.y), (field.x + field.y - 1.0) / max(length(gradient), 0.0001));
++}
++float continuous_corner_extent(float delta, float radius, float smoothing) {
++    if (smoothing <= 0.0 || radius <= 0.0) {
++        return sqrt(max(0.0, radius * radius - delta * delta));
++    }
++    float y = clamp(abs(delta) / radius, 0.0, 1.0);
++    float y2 = y * y;
++    float inside = max(0.0, 1.0 - mix(y2, y2 * y2, smoothing));
++    float a = 1.0 - smoothing;
++    float x2 = 2.0 * inside / max(a + sqrt(a * a + 4.0 * smoothing * inside), 0.0001);
++    return radius * sqrt(max(0.0, x2));
++}
++
++float quad_sdf_impl(float2 corner_center_to_point, float corner_radius, float smoothing) {
++    if (corner_radius > 0.0 && corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
++        if (smoothing > 0.0) {
++            return continuous_corner_sdf(corner_center_to_point, float2(corner_radius, corner_radius), smoothing);
++        }
++    }
+     if (corner_radius == 0.0) {
+         // Fast path for unrounded corners
+         return max(corner_center_to_point.x, corner_center_to_point.y);
+@@ -1105,9 +1269,10 @@ float2 erf(float2 x) {
+ 
+ float blur_along_x(float x, float y, float sigma, float corner,
+                    float2 half_size) {
+-  float delta = min(half_size.y - corner - abs(y), 0.);
+-  float curved =
+-      half_size.x - corner + sqrt(max(0., corner * corner - delta * delta));
++  float smoothing = continuous_corner_smoothing(corner, half_size);
++  float radius = continuous_corner_radius(corner, half_size, smoothing);
++  float delta = min(half_size.y - radius - abs(y), 0.);
++  float curved = half_size.x - radius + continuous_corner_extent(delta, radius, smoothing);
+   float2 integral =
+       0.5 + 0.5 * erf((x + float2(-curved, curved)) * (sqrt(0.5) / sigma));
+   return integral.y - integral.x;
+@@ -1155,6 +1320,12 @@ GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
    GradientColor out;
    if (tag == 0 || tag == 2 || tag == 3) {
      out.solid = hsla_to_rgba(solid);
@@ -2192,7 +2324,7 @@ index 155ceae..ced2163 100644
    } else if (tag == 1) {
      out.color0 = hsla_to_rgba(color0);
      out.color1 = hsla_to_rgba(color1);
-@@ -1260,6 +1381,34 @@ float4 fill_color(Background background,
+@@ -1260,6 +1431,34 @@ float4 fill_color(Background background,
          color.a *= saturate(0.5 - distance);
          break;
      }
@@ -2227,7 +2359,7 @@ index 155ceae..ced2163 100644
      case 3: {
          // checkerboard
          float size = background.gradient_angle_or_pattern_height;
-@@ -1304,6 +1453,10 @@ struct BlurParams {
+@@ -1304,6 +1503,10 @@ struct BlurParams {
    // Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
    // large radii without truncating the gaussian.
    float tap_step;
@@ -2238,7 +2370,7 @@ index 155ceae..ced2163 100644
  };
  
  struct BlurVertexOutput {
-@@ -1348,7 +1501,7 @@ fragment float4 blur_fragment(
+@@ -1348,7 +1551,7 @@ fragment float4 blur_fragment(
      constant BlurParams &params [[buffer(1)]]) {
    constexpr sampler s(mag_filter::linear, min_filter::linear);
    int taps = int(params.tap_count);
@@ -2247,7 +2379,7 @@ index 155ceae..ced2163 100644
    float weight_sum = 0.0;
    for (int i = -taps; i <= taps; i++) {
      float offset = float(i) * params.tap_step;
-@@ -1390,6 +1543,24 @@ fragment float4 blur_composite_fragment(
+@@ -1390,6 +1593,24 @@ fragment float4 blur_composite_fragment(
      constant BlurParams &params [[buffer(1)]],
      constant Size_DevicePixels *viewport_size [[buffer(2)]]) {
    constexpr sampler s(mag_filter::linear, min_filter::linear);
@@ -2272,7 +2404,7 @@ index 155ceae..ced2163 100644
    // Sample the half-res blur by screen position, on the SAME fixed 2:1 grid the snapped downsample
    // wrote (anchored at the origin, independent of viewport parity): 2 * the half-res texture size
    // maps screen pixel p to half-res texel p/2 at every window size, so it doesn't wobble on resize.
-@@ -1407,3 +1578,55 @@ fragment float4 blur_composite_fragment(
+@@ -1407,3 +1628,55 @@ fragment float4 blur_composite_fragment(
    float a = coverage * params.opacity;
    return float4(blurred.rgb * a, blurred.a * a);
  }
@@ -2329,10 +2461,89 @@ index 155ceae..ced2163 100644
 +    return float4(input.ink.rgb,input.ink.a*(core*0.85+halo));
 +}
 diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
-index 18e9a1f..75c7156 100644
+index 18e9a1f..8b98494 100644
 --- a/crates/gpui_wgpu/src/shaders.wgsl
 +++ b/crates/gpui_wgpu/src/shaders.wgsl
-@@ -407,6 +407,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
+@@ -330,9 +330,52 @@ fn erf(v: vec2<f32>) -> vec2<f32> {
+     return s - s / (r2 * r2);
+ }
+ 
++// ListenFree continuous corner geometry. A fourth-order superellipse meets
++// straight edges with zero curvature. At the radius limit retain the true
++// circle/capsule, with a smooth transition during capsule morphs.
++fn continuous_corner_smoothing(radius: f32, half_size: vec2<f32>) -> f32 {
++    if (radius <= 0.0) { return 0.0; }
++    return smoothstep(0.0, max(radius * 0.25, 0.001), min(half_size.x, half_size.y) - radius);
++}
++
++// Extend the transition along both sides rather than just making the
++// corner squarer. A bounded extension preserves adjacent edges and
++// never overlaps another corner; full-radius capsules remain unchanged.
++fn continuous_corner_radius(radius: f32, half_size: vec2<f32>, smoothing: f32) -> f32 {
++    let room = max(0.0, min(half_size.x, half_size.y) - radius);
++    return radius + min(radius * 0.65, room * 0.75) * smoothing;
++}
++
++// Gradient-normalized implicit distance (negative inside). Restrict the
++// additional work to the rounded corner itself; no additional geometry,
++// texture lookups or rendering passes.
++fn continuous_corner_sdf(p: vec2<f32>, radii: vec2<f32>, smoothing: f32) -> f32 {
++    let u = p / radii;
++    let u2 = u * u;
++    let field = mix(u2, u2 * u2, smoothing);
++    let gradient = mix(2.0 * u, 4.0 * u * u2, smoothing) / radii;
++    return max(-min(radii.x, radii.y), (field.x + field.y - 1.0) / max(length(gradient), 0.0001));
++}
++
++// Same implicit contour for the horizontal Gaussian shadow integral.
++// Solving the quadratic in x^2 avoids exponentiation or iterative searches.
++fn continuous_corner_extent(delta: f32, radius: f32, smoothing: f32) -> f32 {
++    if (smoothing <= 0.0 || radius <= 0.0) {
++        return sqrt(max(0.0, radius * radius - delta * delta));
++    }
++    let y = clamp(abs(delta) / radius, 0.0, 1.0);
++    let y2 = y * y;
++    let inside = max(0.0, 1.0 - mix(y2, y2 * y2, smoothing));
++    let a = 1.0 - smoothing;
++    let x2 = 2.0 * inside / max(a + sqrt(a * a + 4.0 * smoothing * inside), 0.0001);
++    return radius * sqrt(max(0.0, x2));
++}
++
+ fn blur_along_x(x: f32, y: f32, sigma: f32, corner: f32, half_size: vec2<f32>) -> f32 {
+-  let delta = min(half_size.y - corner - abs(y), 0.0);
+-  let curved = half_size.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
++  let smoothing = continuous_corner_smoothing(corner, half_size);
++  let radius = continuous_corner_radius(corner, half_size, smoothing);
++  let delta = min(half_size.y - radius - abs(y), 0.0);
++  let curved = half_size.x - radius + continuous_corner_extent(delta, radius, smoothing);
+   let integral = 0.5 + 0.5 * erf((x + vec2<f32>(-curved, curved)) * (sqrt(0.5) / sigma));
+   return integral.y - integral.x;
+ }
+@@ -363,13 +406,20 @@ fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners) -> f32 {
+     let half_size = bounds.size / 2.0;
+     let center = bounds.origin + half_size;
+     let center_to_point = point - center;
+-    let corner_radius = pick_corner_radius(center_to_point, corner_radii);
++    let nominal_radius = pick_corner_radius(center_to_point, corner_radii);
++    let smoothing = continuous_corner_smoothing(nominal_radius, half_size);
++    let corner_radius = continuous_corner_radius(nominal_radius, half_size, smoothing);
+     let corner_to_point = abs(center_to_point) - half_size;
+     let corner_center_to_point = corner_to_point + corner_radius;
+-    return quad_sdf_impl(corner_center_to_point, corner_radius);
++    return quad_sdf_impl(corner_center_to_point, corner_radius, smoothing);
+ }
+ 
+-fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
++fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32, smoothing: f32) -> f32 {
++    if (corner_radius > 0.0 && all(corner_center_to_point > vec2<f32>(0.0))) {
++        if (smoothing > 0.0) {
++            return continuous_corner_sdf(corner_center_to_point, vec2<f32>(corner_radius), smoothing);
++        }
++    }
+     if (corner_radius == 0.0) {
+         // Fast path for unrounded corners.
+         return max(corner_center_to_point.x, corner_center_to_point.y);
+@@ -407,6 +457,10 @@ fn prepare_gradient_color(tag: u32, color_space: u32,
  
      if (tag == 0u || tag == 2u || tag == 3u) {
          result.solid = hsla_to_rgba(solid);
@@ -2343,7 +2554,7 @@ index 18e9a1f..75c7156 100644
      } else if (tag == 1u) {
          // The hsla_to_rgba is returns a linear sRGB color
          result.color0 = hsla_to_rgba(colors[0].color);
-@@ -497,6 +501,39 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
+@@ -497,6 +551,39 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
              background_color = solid_color;
              background_color.a *= saturate(0.5 - distance);
          }
@@ -2383,7 +2594,55 @@ index 18e9a1f..75c7156 100644
          case 3u: {
              // checkerboard
              let size = background.gradient_angle_or_pattern_height;
-@@ -1225,11 +1262,94 @@ struct MonochromeSprite {
+@@ -598,7 +685,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+     let antialias_threshold = 0.5;
+ 
+     // Radius of the nearest corner
+-    let corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
++    let nominal_radius = pick_corner_radius(center_to_point, quad.corner_radii);
++    let smoothing = continuous_corner_smoothing(nominal_radius, half_size);
++    let corner_radius = continuous_corner_radius(nominal_radius, half_size, smoothing);
+ 
+     // Width of the nearest borders
+     let border = vec2<f32>(
+@@ -656,7 +745,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+ 
+     // Signed distance of the point to the outside edge of the quad's border. It
+     // is positive outside this edge, and negative inside.
+-    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
++    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius, smoothing);
+ 
+     // Approximate signed distance of the point to the inside edge of the quad's
+     // border. It is negative outside this edge (within the border), and
+@@ -679,7 +768,11 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+         inner_sdf = -(outer_sdf + reduced_border.x);
+     } else {
+         let ellipse_radii = max(vec2<f32>(0.0), corner_radius - reduced_border);
+-        inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
++        if (smoothing > 0.0 && all(ellipse_radii > vec2<f32>(0.0))) {
++            inner_sdf = -continuous_corner_sdf(corner_center_to_point, ellipse_radii, smoothing);
++        } else {
++            inner_sdf = quarter_ellipse_sdf(corner_center_to_point, max(ellipse_radii, vec2<f32>(0.001)));
++        }
+     }
+ 
+     // Negative when inside the border
+@@ -749,10 +842,10 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+                 // When corners are rounded, the dashes are laid out clockwise
+                 // around the whole perimeter.
+ 
+-                let r_tr = quad.corner_radii.top_right;
+-                let r_br = quad.corner_radii.bottom_right;
+-                let r_bl = quad.corner_radii.bottom_left;
+-                let r_tl = quad.corner_radii.top_left;
++                let r_tr = continuous_corner_radius(quad.corner_radii.top_right, half_size, continuous_corner_smoothing(quad.corner_radii.top_right, half_size));
++                let r_br = continuous_corner_radius(quad.corner_radii.bottom_right, half_size, continuous_corner_smoothing(quad.corner_radii.bottom_right, half_size));
++                let r_bl = continuous_corner_radius(quad.corner_radii.bottom_left, half_size, continuous_corner_smoothing(quad.corner_radii.bottom_left, half_size));
++                let r_tl = continuous_corner_radius(quad.corner_radii.top_left, half_size, continuous_corner_smoothing(quad.corner_radii.top_left, half_size));
+ 
+                 let w_t = quad.border_widths.top;
+                 let w_r = quad.border_widths.right;
+@@ -1225,11 +1318,94 @@ struct MonochromeSprite {
  }
  @group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
  
@@ -2478,7 +2737,7 @@ index 18e9a1f..75c7156 100644
  }
  
  @vertex
-@@ -1240,30 +1360,38 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+@@ -1240,30 +1416,38 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
      var out = MonoSpriteVarying();
      out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
  
@@ -2522,7 +2781,7 @@ index 18e9a1f..75c7156 100644
      grayscale: u32,
      opacity: f32,
      bounds: Bounds,
-@@ -1287,7 +1415,23 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+@@ -1287,7 +1471,23 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
  
      var out = PolySpriteVarying();
      out.position = to_device_position(unit_vertex, sprite.bounds);
@@ -2547,7 +2806,7 @@ index 18e9a1f..75c7156 100644
      out.sprite_id = instance_id;
      out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
      return out;
-@@ -1295,21 +1439,55 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+@@ -1295,21 +1495,55 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
  
  @fragment
  fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
@@ -2607,7 +2866,7 @@ index 18e9a1f..75c7156 100644
  }
  
  // --- surfaces --- //
-@@ -1382,11 +1560,17 @@ struct BlurParams {
+@@ -1382,11 +1616,17 @@ struct BlurParams {
      // 1.0 = snapped 2:1 box downsample (anchor the half-res grid to a fixed 2px grid at the origin
      // so a stationary element blurs identically at every window size); 0.0 = 1:1 copy (scene blit).
      downsample: f32,
@@ -2625,7 +2884,7 @@ index 18e9a1f..75c7156 100644
  
  struct BlurVarying {
      @builtin(position) position: vec4<f32>,
-@@ -1407,6 +1591,7 @@ fn vs_blur_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
+@@ -1407,6 +1647,7 @@ fn vs_blur_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
  
  @fragment
  fn fs_blur_downsample(input: BlurVarying) -> @location(0) vec4<f32> {
@@ -2633,7 +2892,7 @@ index 18e9a1f..75c7156 100644
      if (blur_locals.downsample > 0.5) {
          // Snapped 2:1 box downsample. Half-res texel `px` samples source at full-res coordinate
          // 2*px + 1 (the boundary between source texels 2*px and 2*px+1), so one bilinear tap
-@@ -1454,13 +1639,32 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1454,13 +1695,32 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
          return vec4<f32>(0.0);
      }
  
@@ -2667,7 +2926,7 @@ index 18e9a1f..75c7156 100644
  
      let corner_radii = Corners(
          blur_locals.corner_radii.x,
-@@ -1473,6 +1677,58 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1473,6 +1733,58 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      // isn't sharply truncated at the edge; its shape comes from the blurred group's own alpha.
      let distance = quad_sdf(input.position.xy, blur_locals.bounds, corner_radii);
      let coverage = select(1.0, saturate(0.5 - distance), blur_locals.clip_rounded > 0.5);
@@ -2726,7 +2985,7 @@ index 18e9a1f..75c7156 100644
  
      // The blurred sample is premultiplied (blurring against the transparent, rgb=0 surround scales
      // rgb with the fading alpha), so output premultiplied and let the pipeline blend premultiplied.
-@@ -1481,3 +1737,60 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
+@@ -1481,3 +1793,60 @@ fn fs_blur_composite(input: BlurVarying) -> @location(0) vec4<f32> {
      let c = coverage * blur_locals.opacity;
      return vec4<f32>(blurred.rgb * c, blurred.a * c);
  }
@@ -3330,7 +3589,7 @@ index fb63e9a..8eeef08 100644
          let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
              label: Some("scene_blit"),
 diff --git a/crates/gpui_windows/build.rs b/crates/gpui_windows/build.rs
-index 4d93b0a..90d2338 100644
+index 4d93b0a..4ba7e3d 100644
 --- a/crates/gpui_windows/build.rs
 +++ b/crates/gpui_windows/build.rs
 @@ -31,6 +31,7 @@ mod shader_compilation {
@@ -3341,6 +3600,14 @@ index 4d93b0a..90d2338 100644
              "shadow",
              "path_rasterization",
              "path_sprite",
+@@ -41,6 +42,7 @@ mod shader_compilation {
+             "blur_downsample",
+             "blur",
+             "blur_composite",
++            "window_mask",
+         ];
+ 
+         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);
 diff --git a/crates/gpui_windows/src/directx_atlas.rs b/crates/gpui_windows/src/directx_atlas.rs
 index 6238699..fa79b08 100644
 --- a/crates/gpui_windows/src/directx_atlas.rs
@@ -3609,7 +3876,7 @@ index 6238699..fa79b08 100644
          };
          let big = Size {
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ba71c34..4cbef0d 100644
+index ba71c34..200474b 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -1,13 +1,14 @@
@@ -3618,7 +3885,7 @@ index ba71c34..4cbef0d 100644
      sync::{Arc, OnceLock},
 +    time::{Duration, Instant},
  };
-
+ 
  use anyhow::{Context, Result};
  use gpui_util::ResultExt;
  use windows::{
@@ -3639,7 +3906,7 @@ index ba71c34..4cbef0d 100644
 @@ -96,74 +98,427 @@ struct DirectXResources {
      render_target: Option<ID3D11Texture2D>,
      render_target_view: Option<ID3D11RenderTargetView>,
-
+ 
 -    // Path intermediate textures (with MSAA)
 -    path_intermediate_texture: ID3D11Texture2D,
 -    path_intermediate_srv: Option<ID3D11ShaderResourceView>,
@@ -3649,7 +3916,7 @@ index ba71c34..4cbef0d 100644
 +    scratch: FrameScratch,
 +    viewport: D3D11_VIEWPORT,
 +}
-
+ 
 -    // Offscreen targets for blur filters (each is render-target + shader-resource).
 -    blur: BlurResources,
 +struct PathTargets {
@@ -3658,7 +3925,7 @@ index ba71c34..4cbef0d 100644
 +    msaa: ID3D11Texture2D,
 +    msaa_view: Option<ID3D11RenderTargetView>,
 +}
-
+ 
 -    // Cached viewport
 -    viewport: D3D11_VIEWPORT,
 +impl PathTargets {
@@ -3722,13 +3989,8 @@ index ba71c34..4cbef0d 100644
 +    blur: OnceLock<BlurResources>,
 +    last_tall_blur: Option<Instant>,
 +    reported: Option<(bool, usize, bool, u32, bool)>,
- }
-
--/// Offscreen render targets used by the blur filters. The scene is rendered into `scene_color`
--/// (so filters can sample it), `ping`/`pong` are half-resolution scratch for the separable
--/// gaussian, and `groups` isolate content-filter (`filter`) subtrees — one per nesting level
--/// (indexed by isolation depth), up to [`MAX_FILTER_DEPTH`], so nested content blurs isolate
--/// correctly; deeper nests render inline.
++}
++
 +impl FrameScratch {
 +    fn finish(&mut self, now: Instant, width: u32, height: u32, direct: bool) {
 +        self.paths.expire(now);
@@ -3751,8 +4013,13 @@ index ba71c34..4cbef0d 100644
 +            );
 +        }
 +    }
-+}
-+
+ }
+ 
+-/// Offscreen render targets used by the blur filters. The scene is rendered into `scene_color`
+-/// (so filters can sample it), `ping`/`pong` are half-resolution scratch for the separable
+-/// gaussian, and `groups` isolate content-filter (`filter`) subtrees — one per nesting level
+-/// (indexed by isolation depth), up to [`MAX_FILTER_DEPTH`], so nested content blurs isolate
+-/// correctly; deeper nests render inline.
 +// Scissored blur uses two half-resolution textures, plus the original
 +// downsample for optical filters. Projection alone needs none of these.
  struct BlurResources {
@@ -3778,7 +4045,7 @@ index ba71c34..4cbef0d 100644
 +    pong: ColorTarget,
 +    glass_capture: OnceLock<ColorTarget>,
  }
-
+ 
 -impl BlurResources {
 -    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
 -        let half_w = (width / 2).max(1);
@@ -3934,7 +4201,7 @@ index ba71c34..4cbef0d 100644
 +    ) -> Result<()> {
 +        if needed == full {
 +            self.last_tall_blur = Some(now);
-         }
++        }
 +        if let Some(blur) = self.blur.get() {
 +            if blur.rows >= needed {
 +                if blur.rows < full
@@ -4094,7 +4361,7 @@ index ba71c34..4cbef0d 100644
 +        assert_eq!(projection_rect(&scene, 202, 180), Some([28, 38, 101, 90]));
 +        for marker in &mut scene.filter_boundaries[2..] {
 +            marker.projection.as_mut().unwrap().source.origin.x = ScaledPixels(0.0);
-+        }
+         }
 +        assert_eq!(projection_rect(&scene, 400, 300), None);
 +        scene.filter_boundaries.insert(1, group);
 +        assert!(!projection_scratch_fits(&scene, 200, 180));
@@ -4133,11 +4400,14 @@ index ba71c34..4cbef0d 100644
      path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
      path_sprite_pipeline: PipelineState<PathSprite>,
      underline_pipeline: PipelineState<Underline>,
-@@ -189,10 +547,12 @@ struct DirectXRenderPipelines {
+@@ -189,10 +547,15 @@ struct DirectXRenderPipelines {
      blur_params_buffer: ID3D11Buffer,
      blur_blend_replace: ID3D11BlendState,
      blur_blend_composite: ID3D11BlendState,
 +    blur_scissor_rasterizer: ID3D11RasterizerState,
++    window_mask_vertex: ID3D11VertexShader,
++    window_mask_fragment: ID3D11PixelShader,
++    window_mask_blend: ID3D11BlendState,
  }
  
  struct DirectXGlobalElements {
@@ -4145,17 +4415,17 @@ index ba71c34..4cbef0d 100644
 +    projected_params: Option<ID3D11Buffer>,
      sampler: Option<ID3D11SamplerState>,
  }
-
-@@ -298,7 +658,7 @@ impl DirectXRenderer {
+ 
+@@ -298,7 +661,7 @@ impl DirectXRenderer {
          self.atlas.clone()
      }
-
+ 
 -    fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
 +    fn write_globals(&self) -> Result<()> {
          let resources = self.resources.as_ref().expect("resources missing");
          let device_context = &self
              .devices
-@@ -314,19 +674,30 @@ impl DirectXRenderer {
+@@ -314,19 +677,30 @@ impl DirectXRenderer {
                  grayscale_enhanced_contrast: self.font_info.grayscale_enhanced_contrast,
                  subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
                  is_bgr: self.font_info.is_bgr as u32,
@@ -4194,7 +4464,14 @@ index ba71c34..4cbef0d 100644
              device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
          }
          Ok(())
-@@ -428,57 +799,72 @@ impl DirectXRenderer {
+@@ -422,63 +796,79 @@ impl DirectXRenderer {
+         &mut self,
+         scene: &Scene,
+         background_appearance: WindowBackgroundAppearance,
++        window_corner_radius: f32,
+     ) -> Result<()> {
+         if self.skip_draws {
+             // skip drawing this frame, we just recovered from a device lost event
              // and so likely do not have the textures anymore that are required for drawing
              return Ok(());
          }
@@ -4311,7 +4588,7 @@ index ba71c34..4cbef0d 100644
          let mut filter_stack: Vec<(
              Option<ID3D11RenderTargetView>,
              Option<ID3D11ShaderResourceView>,
-@@ -497,6 +883,7 @@ impl DirectXRenderer {
+@@ -497,6 +887,7 @@ impl DirectXRenderer {
              match batch {
                  PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                  PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
@@ -4319,7 +4596,7 @@ index ba71c34..4cbef0d 100644
                  PrimitiveBatch::Paths(range) => {
                      let paths = &scene.paths[range];
                      self.draw_paths_to_intermediate(paths)?;
-@@ -525,6 +912,7 @@ impl DirectXRenderer {
+@@ -525,6 +916,7 @@ impl DirectXRenderer {
                                  max_blur_radius(&filter.filters),
                                  filter.opacity,
                                  true,
@@ -4327,7 +4604,7 @@ index ba71c34..4cbef0d 100644
                              )?;
                          }
                          Ok::<(), anyhow::Error>(())
-@@ -543,14 +931,39 @@ impl DirectXRenderer {
+@@ -543,14 +935,39 @@ impl DirectXRenderer {
                          // (MAX_FILTER_DEPTH) deeper filters render inline without isolation rather
                          // than corrupting an outer group.
                          let depth = filter_stack.iter().filter(|entry| entry.2).count();
@@ -4372,7 +4649,7 @@ index ba71c34..4cbef0d 100644
                                  }
                                  ctx.OMSetRenderTargets(Some(slice::from_ref(&current_rtv)), None);
                              }
-@@ -559,7 +972,27 @@ impl DirectXRenderer {
+@@ -559,7 +976,27 @@ impl DirectXRenderer {
                          }
                          Ok(())
                      } else if let Some((parent_rtv, parent_srv, isolated)) = filter_stack.pop() {
@@ -4401,7 +4678,7 @@ index ba71c34..4cbef0d 100644
                              self.dx_blur_and_composite(
                                  &current_srv,
                                  &parent_rtv,
-@@ -569,6 +1002,7 @@ impl DirectXRenderer {
+@@ -569,6 +1006,7 @@ impl DirectXRenderer {
                                  max_blur_radius(&boundary.filters),
                                  boundary.opacity,
                                  false,
@@ -4409,14 +4686,17 @@ index ba71c34..4cbef0d 100644
                              )
                          } else {
                              Ok(())
-@@ -602,10 +1036,15 @@ impl DirectXRenderer {
+@@ -602,10 +1040,18 @@ impl DirectXRenderer {
          }
-
+ 
          // Present the offscreen scene by blitting it into the swapchain.
 -        if use_offscreen {
 +        if let Some(scene_srv) = fallback_srv {
              self.dx_blit(&scene_srv, &swapchain_rtv)?;
          }
++        if self.direct_composition.is_some() && window_corner_radius > 0.0 {
++            self.dx_mask_window_corners(&swapchain_rtv, window_corner_radius)?;
++        }
          self.active_render_target = None;
 +        self.resources
 +            .as_mut()
@@ -4425,9 +4705,9 @@ index ba71c34..4cbef0d 100644
 +            .finish(now, self.width, self.height, direct);
          self.present()
      }
-
-@@ -620,8 +1059,19 @@ impl DirectXRenderer {
-
+ 
+@@ -620,8 +1066,19 @@ impl DirectXRenderer {
+ 
          // Clear the render target before resizing
          let devices = self.devices.as_ref().context("devices missing")?;
 -        unsafe { devices.device_context.OMSetRenderTargets(None, None) };
@@ -4446,8 +4726,8 @@ index ba71c34..4cbef0d 100644
 +        resources.swap_srv.take();
          resources.render_target.take();
          resources.render_target_view.take();
-
-@@ -729,6 +1179,18 @@ impl DirectXRenderer {
+ 
+@@ -729,6 +1186,18 @@ impl DirectXRenderer {
          )
      }
  
@@ -4466,8 +4746,8 @@ index ba71c34..4cbef0d 100644
      fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
          if len == 0 {
              return Ok(());
-@@ -758,15 +1220,21 @@ impl DirectXRenderer {
-
+@@ -758,15 +1227,21 @@ impl DirectXRenderer {
+ 
          let devices = self.devices.as_ref().context("devices missing")?;
          let resources = self.resources.as_ref().context("resources missing")?;
 +        let (_, targets) = resources
@@ -4490,7 +4770,7 @@ index ba71c34..4cbef0d 100644
                  None,
              );
          }
-@@ -801,9 +1269,9 @@ impl DirectXRenderer {
+@@ -801,9 +1276,9 @@ impl DirectXRenderer {
          // Resolve MSAA to non-MSAA intermediate texture
          unsafe {
              devices.device_context.ResolveSubresource(
@@ -4502,8 +4782,8 @@ index ba71c34..4cbef0d 100644
                  0,
                  RENDER_TARGET_FORMAT,
              );
-@@ -851,6 +1319,12 @@ impl DirectXRenderer {
-
+@@ -851,6 +1326,12 @@ impl DirectXRenderer {
+ 
          let devices = self.devices.as_ref().context("devices missing")?;
          let resources = self.resources.as_ref().context("resources missing")?;
 +        let (_, targets) = resources
@@ -4515,7 +4795,7 @@ index ba71c34..4cbef0d 100644
          self.pipelines.path_sprite_pipeline.update_buffer(
              &devices.device,
              &devices.device_context,
-@@ -860,7 +1334,7 @@ impl DirectXRenderer {
+@@ -860,7 +1341,7 @@ impl DirectXRenderer {
          // Draw the sprites with the path texture
          self.pipelines.path_sprite_pipeline.draw_with_texture(
              &devices.device_context,
@@ -4524,7 +4804,7 @@ index ba71c34..4cbef0d 100644
              slice::from_ref(&resources.viewport),
              slice::from_ref(&self.globals.global_params_buffer),
              slice::from_ref(&self.globals.sampler),
-@@ -974,11 +1448,13 @@ impl DirectXRenderer {
+@@ -974,11 +1455,13 @@ impl DirectXRenderer {
          blend: &ID3D11BlendState,
          target_rtv: &Option<ID3D11RenderTargetView>,
          source_srv: &Option<ID3D11ShaderResourceView>,
@@ -4538,7 +4818,7 @@ index ba71c34..4cbef0d 100644
      ) -> Result<()> {
          let devices = self.devices.as_ref().context("devices missing")?;
          let ctx = &devices.device_context;
-@@ -988,7 +1464,18 @@ impl DirectXRenderer {
+@@ -988,7 +1471,18 @@ impl DirectXRenderer {
          unsafe {
              // Unbind any SRV at slot 0 so the target texture isn't simultaneously bound as input.
              ctx.PSSetShaderResources(0, Some(&null_srv));
@@ -4558,7 +4838,7 @@ index ba71c34..4cbef0d 100644
                  ctx.ClearRenderTargetView(
                      target_rtv.as_ref().context("blur target view missing")?,
                      &[0.0; 4],
-@@ -1005,10 +1492,17 @@ impl DirectXRenderer {
+@@ -1005,10 +1499,17 @@ impl DirectXRenderer {
              ctx.PSSetConstantBuffers(1, Some(&blur_params));
              ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
              ctx.PSSetShaderResources(0, Some(slice::from_ref(source_srv)));
@@ -4576,7 +4856,7 @@ index ba71c34..4cbef0d 100644
          }
          Ok(())
      }
-@@ -1028,6 +1522,7 @@ impl DirectXRenderer {
+@@ -1028,6 +1529,7 @@ impl DirectXRenderer {
          opacity: f32,
          // Backdrop clips to the rounded rect; content (`filter`) bleeds past its bounds.
          clip_rounded: bool,
@@ -4584,7 +4864,7 @@ index ba71c34..4cbef0d 100644
      ) -> Result<()> {
          // Sigma is halved because the blur runs at half resolution.
          let sigma = (blur_radius * 0.5).max(0.0);
-@@ -1047,49 +1542,121 @@ impl DirectXRenderer {
+@@ -1047,49 +1549,121 @@ impl DirectXRenderer {
          };
          let half_w = (self.width / 2).max(1);
          let half_h = (self.height / 2).max(1);
@@ -4722,7 +5002,7 @@ index ba71c34..4cbef0d 100644
                  sigma,
                  tap_count,
                  tap_step,
-@@ -1099,15 +1666,17 @@ impl DirectXRenderer {
+@@ -1099,15 +1673,17 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -4743,7 +5023,7 @@ index ba71c34..4cbef0d 100644
                  sigma,
                  tap_count,
                  tap_step,
-@@ -1117,6 +1686,7 @@ impl DirectXRenderer {
+@@ -1117,6 +1693,7 @@ impl DirectXRenderer {
              D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
              3,
              true,
@@ -4751,7 +5031,7 @@ index ba71c34..4cbef0d 100644
          )?;
          // Composite the blurred result into the target (preserving its contents).
          self.dx_blur_pass(
-@@ -1124,19 +1694,23 @@ impl DirectXRenderer {
+@@ -1124,23 +1701,64 @@ impl DirectXRenderer {
              &self.pipelines.blur_composite_fragment,
              &self.pipelines.blur_blend_composite,
              target_rtv,
@@ -4776,7 +5056,48 @@ index ba71c34..4cbef0d 100644
          )?;
          Ok(())
      }
-@@ -1158,11 +1732,13 @@ impl DirectXRenderer {
+ 
++    /// Multiply just the four corners of the composed premultiplied swapchain.
++    /// Does not sample the backbuffer, affect the scene's glass capture, or
++    /// allocate another full-window image.
++    fn dx_mask_window_corners(
++        &self,
++        target: &Option<ID3D11RenderTargetView>,
++        radius: f32,
++    ) -> Result<()> {
++        let radius = radius.min(self.width.min(self.height) as f32 / 2.0);
++        if radius <= 0.0 { return Ok(()); }
++        self.write_globals()?;
++        let ctx = &self.devices.as_ref().context("devices missing")?.device_context;
++        let viewport = &self.resources.as_ref().context("resources missing")?.viewport;
++        update_buffer(ctx, &self.pipelines.blur_params_buffer, &[BlurParams {
++            corner_radii: [radius; 4],
++            ..Default::default()
++        }])?;
++        let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
++        let params = [Some(self.pipelines.blur_params_buffer.clone())];
++        unsafe {
++            ctx.PSSetShaderResources(0, Some(&null_srv));
++            ctx.PSSetShaderResources(2, Some(&null_srv));
++            ctx.OMSetRenderTargets(Some(slice::from_ref(target)), None);
++            ctx.RSSetViewports(Some(slice::from_ref(viewport)));
++            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
++            ctx.VSSetShader(&self.pipelines.window_mask_vertex, None);
++            ctx.PSSetShader(&self.pipelines.window_mask_fragment, None);
++            ctx.VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
++            ctx.PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
++            ctx.VSSetConstantBuffers(1, Some(&params));
++            ctx.PSSetConstantBuffers(1, Some(&params));
++            ctx.OMSetBlendState(&self.pipelines.window_mask_blend, None, 0xFFFFFFFF);
++            ctx.DrawInstanced(4, 4, 0, 0);
++        }
++        Ok(())
++    }
++
+     /// Copy the offscreen scene texture into the swapchain render target.
+     fn dx_blit(
+         &self,
+@@ -1158,11 +1776,13 @@ impl DirectXRenderer {
              &self.pipelines.blur_blend_replace,
              target_rtv,
              source_srv,
@@ -4790,10 +5111,10 @@ index ba71c34..4cbef0d 100644
          )
      }
  
-@@ -1235,55 +1811,31 @@ impl DirectXResources {
+@@ -1235,55 +1855,31 @@ impl DirectXResources {
              )?
          };
-
+ 
 -        let (
 -            render_target,
 -            render_target_view,
@@ -4824,7 +5145,7 @@ index ba71c34..4cbef0d 100644
 +            viewport: set_viewport(&devices.device_context, width as f32, height as f32),
          })
      }
-
+ 
 -    #[inline]
      fn recreate_resources(
          &mut self,
@@ -4857,7 +5178,7 @@ index ba71c34..4cbef0d 100644
          Ok(())
      }
  }
-@@ -1304,6 +1856,8 @@ impl DirectXRenderPipelines {
+@@ -1304,6 +1900,8 @@ impl DirectXRenderPipelines {
              64,
              create_blend_state(device)?,
          )?;
@@ -4866,11 +5187,18 @@ index ba71c34..4cbef0d 100644
          let path_rasterization_pipeline = PipelineState::new(
              device,
              "path_rasterization_pipeline",
-@@ -1376,10 +1930,14 @@ impl DirectXRenderPipelines {
+@@ -1376,10 +1974,21 @@ impl DirectXRenderPipelines {
          // Premultiplied (One / InvSrcAlpha) — the composite outputs a premultiplied blurred sample;
          // straight-alpha blending would darken the faded edges.
          let blur_blend_composite = create_blend_state_for_path_sprite(device)?;
 +        let blur_scissor_rasterizer = create_rasterizer_state(device, true)?;
++        let window_mask_vertex = create_vertex_shader(
++            device, RawShaderBytes::new(ShaderModule::WindowMask, ShaderTarget::Vertex)?.as_bytes(),
++        )?;
++        let window_mask_fragment = create_fragment_shader(
++            device, RawShaderBytes::new(ShaderModule::WindowMask, ShaderTarget::Fragment)?.as_bytes(),
++        )?;
++        let window_mask_blend = create_window_mask_blend_state(device)?;
  
          Ok(Self {
              shadow_pipeline,
@@ -4881,16 +5209,19 @@ index ba71c34..4cbef0d 100644
              path_rasterization_pipeline,
              path_sprite_pipeline,
              underline_pipeline,
-@@ -1395,6 +1953,7 @@ impl DirectXRenderPipelines {
+@@ -1395,6 +2004,10 @@ impl DirectXRenderPipelines {
              blur_params_buffer,
              blur_blend_replace,
              blur_blend_composite,
 +            blur_scissor_rasterizer,
++            window_mask_vertex,
++            window_mask_fragment,
++            window_mask_blend,
          })
      }
  }
-@@ -1457,6 +2016,10 @@ impl DirectXGlobalElements {
-
+@@ -1457,6 +2070,10 @@ impl DirectXGlobalElements {
+ 
          Ok(Self {
              global_params_buffer,
 +            projected_params: Some(create_constant_buffer(
@@ -4900,7 +5231,7 @@ index ba71c34..4cbef0d 100644
              sampler,
          })
      }
-@@ -1470,10 +2033,11 @@ struct GlobalParams {
+@@ -1470,10 +2087,11 @@ struct GlobalParams {
      grayscale_enhanced_contrast: f32,
      subpixel_enhanced_contrast: f32,
      is_bgr: u32,
@@ -4914,7 +5245,7 @@ index ba71c34..4cbef0d 100644
  /// as constant buffers require). Updated per blur pass via `update_buffer`.
  #[repr(C)]
  #[derive(Clone, Copy)]
-@@ -1495,7 +2059,18 @@ struct BlurParams {
+@@ -1495,7 +2113,18 @@ struct BlurParams {
      /// Spacing between taps in pixels (gaussian passes only); >1 lets `tap_count` taps span very
      /// large radii without truncating the gaussian, matching the wgpu backend.
      tap_step: f32,
@@ -4933,7 +5264,7 @@ index ba71c34..4cbef0d 100644
  
  impl Default for BlurParams {
      fn default() -> Self {
-@@ -1510,6 +2085,11 @@ impl Default for BlurParams {
+@@ -1510,6 +2139,11 @@ impl Default for BlurParams {
              clip_rounded: 0.0,
              downsample: 0.0,
              tap_step: 0.0,
@@ -4945,10 +5276,10 @@ index ba71c34..4cbef0d 100644
          }
      }
  }
-@@ -1721,6 +2301,23 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+@@ -1721,6 +2355,23 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
      Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
  }
-
+ 
 +// Retain the original offscreen path when the adapter rejects shader input.
 +// The environment switch lets the same binary exercise both paths in A/B tests.
 +fn create_readable_swap_chain(
@@ -4969,7 +5300,7 @@ index ba71c34..4cbef0d 100644
  fn create_swap_chain_for_composition(
      dxgi_factory: &IDXGIFactory6,
      device: &ID3D11Device,
-@@ -1744,7 +2341,9 @@ fn create_swap_chain_for_composition(
+@@ -1744,7 +2395,9 @@ fn create_swap_chain_for_composition(
          AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
          Flags: 0,
      };
@@ -4978,9 +5309,9 @@ index ba71c34..4cbef0d 100644
 +        dxgi_factory.CreateSwapChainForComposition(device, desc, None)
 +    })
  }
-
+ 
  fn create_swap_chain(
-@@ -1772,47 +2371,32 @@ fn create_swap_chain(
+@@ -1772,47 +2425,32 @@ fn create_swap_chain(
          AlphaMode: DXGI_ALPHA_MODE_IGNORE,
          Flags: 0,
      };
@@ -4992,7 +5323,7 @@ index ba71c34..4cbef0d 100644
      unsafe { dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) }?;
      Ok(swap_chain)
  }
-
+ 
  #[inline]
 -fn create_resources(
 -    devices: &DirectXRendererDevices,
@@ -5040,13 +5371,13 @@ index ba71c34..4cbef0d 100644
 +    }
 +    srv
  }
-
+ 
  #[inline]
 -/// Flatten a `Corners` into the `[tl, tr, br, bl]` order expected by the blur composite shader.
  fn corner_radii_array(corners: Corners<ScaledPixels>) -> [f32; 4] {
      [
          corners.top_left.0,
-@@ -1950,7 +2534,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
+@@ -1950,7 +2588,7 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
  }
  
  #[inline]
@@ -5055,7 +5386,7 @@ index ba71c34..4cbef0d 100644
      let desc = D3D11_RASTERIZER_DESC {
          FillMode: D3D11_FILL_SOLID,
          CullMode: D3D11_CULL_NONE,
-@@ -1959,7 +2543,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1959,7 +2597,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          DepthBiasClamp: 0.0,
          SlopeScaledDepthBias: 0.0,
          DepthClipEnable: true.into(),
@@ -5064,7 +5395,7 @@ index ba71c34..4cbef0d 100644
          MultisampleEnable: true.into(),
          AntialiasedLineEnable: false.into(),
      };
-@@ -1968,6 +2552,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1968,6 +2606,11 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
          device.CreateRasterizerState(&desc, Some(&mut state))?;
          state.unwrap()
      };
@@ -5076,7 +5407,32 @@ index ba71c34..4cbef0d 100644
      unsafe { device_context.RSSetState(&rasterizer_state) };
      Ok(())
  }
-@@ -2219,6 +2808,7 @@ pub(crate) mod shader_resources {
+@@ -2052,6 +2695,24 @@ fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11Ble
+     }
+ }
+ 
++// Destination premultiplied color and alpha are both multiplied by coverage.
++fn create_window_mask_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
++    let mut desc = D3D11_BLEND_DESC::default();
++    desc.RenderTarget[0].BlendEnable = true.into();
++    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
++    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
++    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
++    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
++    desc.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_ALPHA;
++    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_SRC_ALPHA;
++    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
++    unsafe {
++        let mut state = None;
++        device.CreateBlendState(&desc, Some(&mut state))?;
++        Ok(state.unwrap())
++    }
++}
++
+ /// Create a CPU-writable dynamic constant buffer of the given byte size (rounded up to 16).
+ #[inline]
+ fn create_constant_buffer(device: &ID3D11Device, byte_size: usize) -> Result<ID3D11Buffer> {
+@@ -2219,6 +2880,7 @@ pub(crate) mod shader_resources {
      #[derive(Copy, Clone, Debug, Eq, PartialEq)]
      pub(crate) enum ShaderModule {
          Quad,
@@ -5084,7 +5440,15 @@ index ba71c34..4cbef0d 100644
          Shadow,
          Underline,
          PathRasterization,
-@@ -2275,6 +2865,7 @@ pub(crate) mod shader_resources {
+@@ -2230,6 +2892,7 @@ pub(crate) mod shader_resources {
+         BlurDownsample,
+         Blur,
+         BlurComposite,
++        WindowMask,
+     }
+ 
+     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+@@ -2275,6 +2938,7 @@ pub(crate) mod shader_resources {
                      ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
                      ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
                  },
@@ -5092,7 +5456,18 @@ index ba71c34..4cbef0d 100644
                  ShaderModule::Shadow => match target {
                      ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
                      ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
-@@ -2398,6 +2989,7 @@ pub(crate) mod shader_resources {
+@@ -2319,6 +2983,10 @@ pub(crate) mod shader_resources {
+                     ShaderTarget::Vertex => BLUR_COMPOSITE_VERTEX_BYTES,
+                     ShaderTarget::Fragment => BLUR_COMPOSITE_FRAGMENT_BYTES,
+                 },
++                ShaderModule::WindowMask => match target {
++                    ShaderTarget::Vertex => WINDOW_MASK_VERTEX_BYTES,
++                    ShaderTarget::Fragment => WINDOW_MASK_FRAGMENT_BYTES,
++                },
+             };
+             Self { inner: bytes }
+         }
+@@ -2398,6 +3066,7 @@ pub(crate) mod shader_resources {
          pub fn as_str(self) -> &'static str {
              match self {
                  ShaderModule::Quad => "quad",
@@ -5100,8 +5475,16 @@ index ba71c34..4cbef0d 100644
                  ShaderModule::Shadow => "shadow",
                  ShaderModule::Underline => "underline",
                  ShaderModule::PathRasterization => "path_rasterization",
+@@ -2409,6 +3078,7 @@ pub(crate) mod shader_resources {
+                 ShaderModule::BlurDownsample => "blur_downsample",
+                 ShaderModule::Blur => "blur",
+                 ShaderModule::BlurComposite => "blur_composite",
++                ShaderModule::WindowMask => "window_mask",
+             }
+         }
+     }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 579ac8d..bc1cbe5 100644
+index 579ac8d..89945cc 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -6,10 +6,12 @@ cbuffer GlobalParams: register(b0) {
@@ -5118,7 +5501,81 @@ index 579ac8d..bc1cbe5 100644
  SamplerState s_sprite: register(s0);
  
  struct SubpixelSpriteFragmentOutput {
-@@ -313,6 +315,12 @@ GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, Lin
+@@ -230,9 +232,43 @@ float2 erf(float2 x) {
+     return s - s / (x * x);
+ }
+ 
++// ListenFree continuous corner shape, shared by quads, image masks,
++// backdrop refraction and shadows. Preserve exact circles and capsules.
++float continuous_corner_smoothing(float radius, float2 half_size) {
++    if (radius <= 0.0) return 0.0;
++    return smoothstep(0.0, max(radius * 0.25, 0.001), min(half_size.x, half_size.y) - radius);
++}
++// Extend the continuous tangent region while preserving the size and the
++// neighboring corner budget; exact circles and semicircular capsule caps
++// keep their original radius.
++float continuous_corner_radius(float radius, float2 half_size, float smoothing) {
++    float room = max(0.0, min(half_size.x, half_size.y) - radius);
++    return radius + min(radius * 0.65, room * 0.75) * smoothing;
++}
++float continuous_corner_sdf(float2 p, float2 radii, float smoothing) {
++    float2 u = p / radii;
++    float2 u2 = u * u;
++    float2 field = lerp(u2, u2 * u2, smoothing);
++    float2 gradient = lerp(2.0 * u, 4.0 * u * u2, smoothing) / radii;
++    return max(-min(radii.x, radii.y), (field.x + field.y - 1.0) / max(length(gradient), 0.0001));
++}
++float continuous_corner_extent(float delta, float radius, float smoothing) {
++    if (smoothing <= 0.0 || radius <= 0.0) {
++        return sqrt(max(0.0, radius * radius - delta * delta));
++    }
++    float y = clamp(abs(delta) / radius, 0.0, 1.0);
++    float y2 = y * y;
++    float inside = max(0.0, 1.0 - lerp(y2, y2 * y2, smoothing));
++    float a = 1.0 - smoothing;
++    float x2 = 2.0 * inside / max(a + sqrt(a * a + 4.0 * smoothing * inside), 0.0001);
++    return radius * sqrt(max(0.0, x2));
++}
++
+ float blur_along_x(float x, float y, float sigma, float corner, float2 half_size) {
+-    float delta = min(half_size.y - corner - abs(y), 0.);
+-    float curved = half_size.x - corner + sqrt(max(0., corner * corner - delta * delta));
++    float smoothing = continuous_corner_smoothing(corner, half_size);
++    float radius = continuous_corner_radius(corner, half_size, smoothing);
++    float delta = min(half_size.y - radius - abs(y), 0.);
++    float curved = half_size.x - radius + continuous_corner_extent(delta, radius, smoothing);
+     float2 integral = 0.5 + 0.5 * erf((x + float2(-curved, curved)) * (sqrt(0.5) / sigma));
+     return integral.y - integral.x;
+ }
+@@ -282,7 +318,12 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds bounds,
+ }
+ 
+ // Implementation of quad signed distance field
+-float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
++float quad_sdf_impl(float2 corner_center_to_point, float corner_radius, float smoothing) {
++    if (corner_radius > 0.0 && corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
++        if (smoothing > 0.0) {
++            return continuous_corner_sdf(corner_center_to_point, float2(corner_radius, corner_radius), smoothing);
++        }
++    }
+     if (corner_radius == 0.0) {
+         // Fast path for unrounded corners
+         return max(corner_center_to_point.x, corner_center_to_point.y);
+@@ -303,16 +344,24 @@ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
+     float2 half_size = bounds.size / 2.;
+     float2 center = bounds.origin + half_size;
+     float2 center_to_point = pt - center;
+-    float corner_radius = pick_corner_radius(center_to_point, corner_radii);
++    float nominal_radius = pick_corner_radius(center_to_point, corner_radii);
++    float smoothing = continuous_corner_smoothing(nominal_radius, half_size);
++    float corner_radius = continuous_corner_radius(nominal_radius, half_size, smoothing);
+     float2 corner_to_point = abs(center_to_point) - half_size;
+     float2 corner_center_to_point = corner_to_point + corner_radius;
+-    return quad_sdf_impl(corner_center_to_point, corner_radius);
++    return quad_sdf_impl(corner_center_to_point, corner_radius, smoothing);
+ }
+ 
+ GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, LinearColorStop colors[2]) {
      GradientColor output;
      if (tag == 0 || tag == 2 || tag == 3) {
          output.solid = hsla_to_rgba(solid);
@@ -5131,7 +5588,7 @@ index 579ac8d..bc1cbe5 100644
      } else if (tag == 1) {
          output.color0 = hsla_to_rgba(colors[0].color);
          output.color1 = hsla_to_rgba(colors[1].color);
-@@ -418,6 +426,34 @@ float4 gradient_color(Background background,
+@@ -418,6 +467,34 @@ float4 gradient_color(Background background,
              color.a *= saturate(0.5 - distance);
              break;
          }
@@ -5166,31 +5623,79 @@ index 579ac8d..bc1cbe5 100644
          case 3: {
              // checkerboard
              float size = background.gradient_angle_or_pattern_height;
-@@ -551,6 +587,7 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint quad_id: SV_Insta
+@@ -551,6 +628,7 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint quad_id: SV_Insta
  }
-
+ 
  float4 quad_fragment(QuadFragmentInput input): SV_Target {
 +    input.position.xy += stage_origin;
      Quad quad = quads[input.quad_id];
      float4 background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
      input.background_solid, input.background_color0, input.background_color1);
-@@ -904,6 +941,7 @@ ShadowVertexOutput shadow_vertex(uint vertex_id: SV_VertexID, uint shadow_id: SV
+@@ -579,7 +657,9 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
+     const float antialias_threshold = 0.5;
+ 
+     // Radius of the nearest corner
+-    float corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
++    float nominal_radius = pick_corner_radius(center_to_point, quad.corner_radii);
++    float smoothing = continuous_corner_smoothing(nominal_radius, half_size);
++    float corner_radius = continuous_corner_radius(nominal_radius, half_size, smoothing);
+ 
+     float2 border = float2(
+         center_to_point.x < 0.0 ? quad.border_widths.left : quad.border_widths.right,
+@@ -629,7 +709,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
+     }
+ 
+     // Signed distance of the point to the outside edge of the quad's border
+-    float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
++    float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius, smoothing);
+ 
+     // Approximate signed distance of the point to the inside edge of the quad's
+     // border. It is negative outside this edge (within the border), and
+@@ -652,7 +732,11 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
+         inner_sdf = -(outer_sdf + reduced_border.x);
+     } else {
+         float2 ellipse_radii = max(float2(0.0, 0.0), float2(corner_radius, corner_radius) - reduced_border);
+-        inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
++        if (smoothing > 0.0 && ellipse_radii.x > 0.0 && ellipse_radii.y > 0.0) {
++            inner_sdf = -continuous_corner_sdf(corner_center_to_point, ellipse_radii, smoothing);
++        } else {
++            inner_sdf = quarter_ellipse_sdf(corner_center_to_point, max(ellipse_radii, float2(0.001, 0.001)));
++        }
+     }
+ 
+     // Negative when inside the border
+@@ -711,10 +795,10 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
+                 // When corners are rounded, the dashes are laid out clockwise
+                 // around the whole perimeter.
+ 
+-                float r_tr = quad.corner_radii.top_right;
+-                float r_br = quad.corner_radii.bottom_right;
+-                float r_bl = quad.corner_radii.bottom_left;
+-                float r_tl = quad.corner_radii.top_left;
++                float r_tr = continuous_corner_radius(quad.corner_radii.top_right, half_size, continuous_corner_smoothing(quad.corner_radii.top_right, half_size));
++                float r_br = continuous_corner_radius(quad.corner_radii.bottom_right, half_size, continuous_corner_smoothing(quad.corner_radii.bottom_right, half_size));
++                float r_bl = continuous_corner_radius(quad.corner_radii.bottom_left, half_size, continuous_corner_smoothing(quad.corner_radii.bottom_left, half_size));
++                float r_tl = continuous_corner_radius(quad.corner_radii.top_left, half_size, continuous_corner_smoothing(quad.corner_radii.top_left, half_size));
+ 
+                 float w_t = quad.border_widths.top;
+                 float w_r = quad.border_widths.right;
+@@ -904,6 +988,7 @@ ShadowVertexOutput shadow_vertex(uint vertex_id: SV_VertexID, uint shadow_id: SV
  }
-
+ 
  float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
 +    input.position.xy += stage_origin;
      Shadow shadow = shadows[input.shadow_id];
-
+ 
      float2 half_size = shadow.bounds.size / 2.;
-@@ -1097,6 +1135,7 @@ UnderlineVertexOutput underline_vertex(uint vertex_id: SV_VertexID, uint underli
+@@ -1097,6 +1182,7 @@ UnderlineVertexOutput underline_vertex(uint vertex_id: SV_VertexID, uint underli
  }
-
+ 
  float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
 +    input.position.xy += stage_origin;
      const float WAVE_FREQUENCY = 2.0;
      const float WAVE_HEIGHT_RATIO = 0.8;
-
-@@ -1139,10 +1178,70 @@ struct MonochromeSprite {
+ 
+@@ -1139,10 +1225,70 @@ struct MonochromeSprite {
      TransformationMatrix transformation;
  };
  
@@ -5261,7 +5766,7 @@ index 579ac8d..bc1cbe5 100644
      float4 clip_distance: SV_ClipDistance;
  };
  
-@@ -1150,6 +1249,9 @@ struct MonochromeSpriteFragmentInput {
+@@ -1150,6 +1296,9 @@ struct MonochromeSpriteFragmentInput {
      float4 position: SV_Position;
      float2 tile_position: POSITION;
      nointerpolation float4 color: COLOR;
@@ -5271,7 +5776,7 @@ index 579ac8d..bc1cbe5 100644
      float4 clip_distance: SV_ClipDistance;
  };
  
-@@ -1161,21 +1263,38 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1161,21 +1310,38 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
      float4 device_position =
          to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
      float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
@@ -5314,7 +5819,7 @@ index 579ac8d..bc1cbe5 100644
  }
  
  MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
-@@ -1183,7 +1302,15 @@ MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID,
+@@ -1183,7 +1349,15 @@ MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID,
  }
  
  SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentInput input) {
@@ -5331,7 +5836,7 @@ index 579ac8d..bc1cbe5 100644
      if (is_bgr) {
          sample = sample.bgr;
      }
-@@ -1191,7 +1318,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
+@@ -1191,7 +1365,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
  
      SubpixelSpriteFragmentOutput output;
      output.foreground = float4(input.color.rgb, 1.0f);
@@ -5340,7 +5845,7 @@ index 579ac8d..bc1cbe5 100644
      return output;
  }
  
-@@ -1203,7 +1330,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
+@@ -1203,7 +1377,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
  
  struct PolychromeSprite {
      uint order;
@@ -5349,7 +5854,7 @@ index 579ac8d..bc1cbe5 100644
      uint grayscale;
      float opacity;
      Bounds bounds;
-@@ -1233,7 +1360,22 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1233,7 +1407,22 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
      float4 device_position = to_device_position(unit_vertex, sprite.bounds);
      float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
                                                      sprite.content_mask);
@@ -5373,7 +5878,7 @@ index 579ac8d..bc1cbe5 100644
  
      PolychromeSpriteVertexOutput output;
      output.position = device_position;
-@@ -1244,16 +1386,52 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
+@@ -1244,16 +1433,52 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
  }
  
  float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
@@ -5429,7 +5934,7 @@ index 579ac8d..bc1cbe5 100644
      return color;
  }
  
-@@ -1281,6 +1459,11 @@ cbuffer BlurParams: register(b1) {
+@@ -1281,8 +1506,44 @@ cbuffer BlurParams: register(b1) {
      // Spacing between taps in pixels (gaussian passes only); >1 lets `blur_tap_count` taps span
      // very large radii without truncating the gaussian.
      float blur_tap_step;
@@ -5438,10 +5943,43 @@ index 579ac8d..bc1cbe5 100644
 +    float4 blur_projection_centers;
 +    float4 blur_projection_source;
 +    float4 blur_projection_fade;
++};
++
++// Final alpha mask for an ordinary restored DirectComposition window. Only
++// four tiny corner quads are rasterized. Destination pixels (premultiplied RGB
++// and alpha) are multiplied by the same continuous contour as quads/images.
++// This deliberately does not use a window region or another scene texture.
++struct WindowMaskVertexOutput {
++    float4 position: SV_Position;
  };
  
++WindowMaskVertexOutput window_mask_vertex(uint vertex_id: SV_VertexID, uint corner_id: SV_InstanceID) {
++    float r = blur_corner_radii.x;
++    float2 half_size = global_viewport_size * 0.5;
++    float smoothing = continuous_corner_smoothing(r, half_size);
++    float extent = min(continuous_corner_radius(r, half_size, smoothing) + 1.0, min(half_size.x, half_size.y));
++    float2 side = float2(float(corner_id & 1u), float((corner_id >> 1u) & 1u));
++    float2 uv = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
++    float2 point = side * (global_viewport_size - extent) + uv * extent;
++    WindowMaskVertexOutput output;
++    output.position = float4(point / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
++    return output;
++}
++
++float4 window_mask_fragment(WindowMaskVertexOutput input): SV_Target {
++    Bounds rect;
++    rect.origin = float2(0.0, 0.0);
++    rect.size = global_viewport_size;
++    Corners radii;
++    radii.top_left = radii.top_right = radii.bottom_left = radii.bottom_right = blur_corner_radii.x;
++    float coverage = saturate(0.5 - quad_sdf(input.position.xy, rect, radii));
++    return float4(0.0, 0.0, 0.0, coverage);
++}
++
  struct BlurVertexOutput {
-@@ -1309,7 +1492,9 @@ float4 blur_downsample_fragment(BlurVertexOutput input): SV_Target {
+     float4 position: SV_Position;
+     float2 uv: TEXCOORD0;
+@@ -1309,7 +1570,9 @@ float4 blur_downsample_fragment(BlurVertexOutput input): SV_Target {
          // implicit floor(W/2) grid stretches and the halo wobbles by ~1px on resize.
          uint sw, sh;
          t_sprite.GetDimensions(sw, sh);
@@ -5452,7 +5990,7 @@ index 579ac8d..bc1cbe5 100644
          return t_sprite.SampleLevel(s_sprite, src_uv, 0.0);
      }
      // 1:1 copy at matching resolution (used to blit the offscreen scene into the swapchain).
-@@ -1352,12 +1537,36 @@ BlurCompositeVertexOutput blur_composite_vertex(uint vertex_id: SV_VertexID) {
+@@ -1352,12 +1615,36 @@ BlurCompositeVertexOutput blur_composite_vertex(uint vertex_id: SV_VertexID) {
  }
  
  float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
@@ -5490,7 +6028,7 @@ index 579ac8d..bc1cbe5 100644
      float4 blurred = t_sprite.SampleLevel(s_sprite, uv, 0.0);
      Corners radii;
      radii.top_left = blur_corner_radii.x;
-@@ -1368,6 +1577,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1368,6 +1655,51 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      // Backdrop clips to the rounded rect (the panel has a defined shape); content blur bleeds past
      // its bounds like CSS `filter: blur`, so its shape comes from the blurred group's own alpha.
      float coverage = blur_clip_rounded > 0.5 ? saturate(0.5 - distance) : 1.0;
@@ -5542,7 +6080,7 @@ index 579ac8d..bc1cbe5 100644
      // The blurred sample is premultiplied (blurring against the transparent surround scales rgb
      // with the fading alpha), so output premultiplied and use a premultiplied-blend state. A
      // backdrop's scene is opaque (so this replaces); a content-filter group is transparent outside
-@@ -1375,3 +1629,62 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
+@@ -1375,3 +1707,62 @@ float4 blur_composite_fragment(BlurCompositeFragmentInput input): SV_Target {
      float a = coverage * blur_opacity;
      return float4(blurred.rgb * a, blurred.a * a);
  }
@@ -5605,3 +6143,37 @@ index 579ac8d..bc1cbe5 100644
 +    float halo=exp(-r*r*5.5)*0.24*(1.0-smoothstep(0.8,1.0,r));
 +    return float4(input.ink.rgb,input.ink.a*(core*0.85+halo));
 +}
+diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
+index e4c49b7..67fc2c2 100644
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -1094,10 +1094,28 @@ impl PlatformWindow for WindowsWindow {
+     fn draw(&self, scene: &Scene) {
+         #[cfg(not(feature = "wgpu"))]
+         {
++            let appearance = self.state.background_appearance.get();
++            let bounds = self.state.bounds();
++            let work = self.state.display.get().visible_bounds();
++            // Preserve fullscreen/maximized and OS-snapped edges. The 12px
++            // tolerance covers Win32's nonclient resize border at mixed DPI.
++            let near = |a: Pixels, b: Pixels| (a.as_f32() - b.as_f32()).abs() <= 12.0;
++            let l = near(bounds.left(), work.left());
++            let r = near(bounds.right(), work.right());
++            let t = near(bounds.top(), work.top());
++            let b = near(bounds.bottom(), work.bottom());
++            let tiled = (l && r) || (t && b) || ((l || r) && (t || b));
++            let radius = if self.hide_title_bar && self.is_resizable
++                && self.parent_hwnd.is_none()
++                && appearance == WindowBackgroundAppearance::Opaque
++                && !self.state.is_maximized() && !self.state.is_fullscreen() && !tiled
++            {
++                14.0 * self.state.scale_factor.get()
++            } else { 0.0 };
+             self.state
+                 .renderer
+                 .borrow_mut()
+-                .draw(scene, self.state.background_appearance.get())
++                .draw(scene, appearance, radius)
+                 .log_err();
+         }
+ 

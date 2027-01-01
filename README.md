@@ -4,9 +4,9 @@
 
 ## Windows 安装与升级
 
-[下载最新 Windows x64 安装包和校验文件](https://github.com/Tabris-Ayanami/ListenFree-Next/releases/latest) · [v1.2.0 安装包](https://github.com/Tabris-Ayanami/ListenFree-Next/releases/download/v1.2.0/ListenFree-Next-v1.2.0-windows-x64-setup.exe)
+[下载最新 Windows x64 安装包和校验文件](https://github.com/Tabris-Ayanami/ListenFree-Next/releases/latest)
 
-v1.2.0 统一了沉浸页与侧栏的歌词排版。译文和罗马音跟随原文整组滚动，逐字高亮和缩放保持换行位置稳定。点击歌词按原始时间戳跳转。
+v1.4.0 统一连续曲率圆角、右键菜单、沉浸窗口控制，优化软件更新下载，并修复唱片封面交接、动态封面旋转、逐字歌词合并和间奏焦点。保持 ListenFree 原有页面和控制逻辑。
 
 公开下载无需 GitHub 账号或 GitHub CLI。首次安装或从 v1.0.0 升级时，请完全退出托盘里的播放器和后台核心，运行安装包。升级请选择原程序目录，保留同目录下的 `ListenFreeNextPreview-data`。卸载也会保留这个数据目录。
 

@@ -163,7 +163,7 @@ pub(super) fn focus_rows(mut lines: Vec<LrcLine>) -> Vec<LrcLine> {
     // Stable sort keeps the author's order for equally informative rows.
     lines.sort_by_key(|row| (row.time_ms, row.text.trim().is_empty(), row.words.is_empty()));
     lines.dedup_by(|extra, main| {
-        if main.time_ms != extra.time_ms {
+        if main.time_ms != extra.time_ms || main.is_bg != extra.is_bg || main.is_duet != extra.is_duet {
             return false;
         }
         let text = extra.text.trim();
@@ -172,6 +172,9 @@ pub(super) fn focus_rows(mut lines: Vec<LrcLine>) -> Vec<LrcLine> {
             || Some(text) == main.romanization.as_deref()
         {
             return true;
+        }
+        if !main.words.is_empty() && !extra.words.is_empty() {
+            return false; // Distinct simultaneously sung originals are not subtitles.
         }
         // The application writes flattened LRC in original/translation/reading
         // order. A Latin reading can also appear without a Chinese translation.
@@ -880,16 +883,102 @@ pub(crate) fn parse_kuwo_timed(content: &str) -> Option<Vec<LrcLine>> {
     has_words.then(||focus_rows(rows))
 }
 
-/// Attach independent subtitle tracks at their exact original timestamp.
-/// Missing translations/readings remain missing; no alignment guesses.
-fn attach_secondary(lines: &mut [LrcLine], source: Option<&str>, romanization: bool) {
+/// LRC and karaoke clocks can differ by a few hundred milliseconds. Only
+/// align identical originals, with a bounded window and one-to-one pairing.
+/// Exact matches are reserved first, so genuine quick repeats are not lost.
+const TRACK_CLOCK_DRIFT_MS: u64 = 750;
+
+fn normalized_original(text: &str) -> String {
+    let punctuation = |c: char| c.is_ascii_punctuation() || matches!(c,
+        '　'..='〿' | '‐'..='‧' | '！'..='／' | '：'..='＠'
+        | '［'..='｀' | '｛'..='･');
+    let mut result = String::with_capacity(text.len());
+    let mut previous = None;
+    let mut whitespace = false;
+    for c in text.chars() {
+        if c.is_whitespace() { whitespace = true; continue; }
+        if whitespace && previous.is_some_and(|p| !punctuation(p) && !punctuation(c)
+            && !(is_cjk_char(p) && is_cjk_char(c))) {
+            result.push(' ');
+        }
+        result.push(c);
+        previous = Some(c);
+        whitespace = false;
+    }
+    result
+}
+
+fn same_original(a: &LrcLine, b: &LrcLine) -> bool {
+    !a.text.trim().is_empty() && a.is_bg == b.is_bg && a.is_duet == b.is_duet
+        && (a.text == b.text || normalized_original(&a.text) == normalized_original(&b.text))
+}
+
+/// Return aliases mapping ordinary timestamps to canonical rows. Word times
+/// remain untouched; unmatched ordinary rows remain available for partial YRC.
+fn merge_original_tracks(mut timed: Vec<LrcLine>, ordinary: Vec<LrcLine>) -> (Vec<LrcLine>, Vec<(u64, u64)>) {
+    timed.sort_by_key(|row| row.time_ms);
+    let mut used = vec![false; timed.len()];
+    let mut matched = vec![None; ordinary.len()];
+    for exact in [true, false] {
+        for (i, plain) in ordinary.iter().enumerate() {
+            if matched[i].is_some() { continue; }
+            let window = if exact { 0 } else { TRACK_CLOCK_DRIFT_MS };
+            let first = timed.partition_point(|row| row.time_ms < plain.time_ms.saturating_sub(window));
+            let last = timed.partition_point(|row| row.time_ms <= plain.time_ms.saturating_add(window));
+            if let Some(j) = (first..last).filter(|&j| !used[j] && same_original(&timed[j], plain))
+                .min_by_key(|&j| timed[j].time_ms.abs_diff(plain.time_ms))
+            {
+                used[j] = true;
+                matched[i] = Some(j);
+            }
+        }
+    }
+    let mut aliases = Vec::new();
+    for (plain, matched) in ordinary.into_iter().zip(matched) {
+        if let Some(j) = matched {
+            let row = &mut timed[j];
+            aliases.push((plain.time_ms, row.time_ms));
+            if row.translation.is_none() { row.translation = plain.translation; }
+            if row.romanization.is_none() { row.romanization = plain.romanization; }
+        } else if plain.text.trim().is_empty() && timed.iter().any(|r| r.time_ms == plain.time_ms) {
+            continue;
+        } else {
+            timed.push(plain);
+        }
+    }
+    timed.sort_by_key(|r| r.time_ms);
+    (timed, aliases)
+}
+
+/// Exact subtitle timestamps take priority. If a subtitle uses the ordinary
+/// LRC clock, only use the timestamp alias of an independently matched original.
+fn attach_secondary(lines: &mut [LrcLine], source: Option<&str>, romanization: bool, aliases: &[(u64, u64)]) {
     let Some(aux) = source.and_then(parse_lrc) else { return };
-    let mut index = 0;
-    for line in lines {
-        while index < aux.len() && aux[index].time_ms < line.time_ms { index += 1; }
-        if let Some(found) = aux.get(index).filter(|a| a.time_ms == line.time_ms && !a.text.is_empty()) {
-            if romanization { line.romanization = Some(found.text.clone()); }
-            else { line.translation = Some(found.text.clone()); }
+    let mut assigned = vec![false; lines.len()];
+    let mut used = vec![false; aux.len()];
+    for exact in [true, false] {
+        for (i, item) in aux.iter().enumerate() {
+            if used[i] || item.text.trim().is_empty() { continue; }
+            let alias = aliases.iter().find(|(plain, _)| *plain == item.time_ms).map(|&(_, timed)| timed);
+            // If both clocks have an exact but DIFFERENT corresponding row,
+            // the auxiliary stream alone cannot disambiguate the originals.
+            // Do not attach a translation to the wrong repeated syllable.
+            if alias.is_some_and(|mapped| mapped != item.time_ms)
+                && lines.iter().any(|row| row.time_ms == item.time_ms && !row.is_bg && !row.text.trim().is_empty()) {
+                continue;
+            }
+            let target = if exact { Some(item.time_ms) } else { alias };
+            let Some(target) = target else { continue; };
+            let first = lines.partition_point(|row| row.time_ms < target);
+            let last = lines.partition_point(|row| row.time_ms <= target);
+            // An ambiguous simultaneous original must not receive a guessed translation.
+            let mut candidates = (first..last).filter(|&j| !lines[j].is_bg && !lines[j].text.trim().is_empty());
+            let Some(j) = candidates.next() else { continue; };
+            if candidates.next().is_some() || assigned[j] { continue; }
+            if romanization { lines[j].romanization = Some(item.text.clone()); }
+            else { lines[j].translation = Some(item.text.clone()); }
+            assigned[j] = true;
+            used[i] = true;
         }
     }
 }
@@ -951,27 +1040,13 @@ pub(crate) fn parse_awlrc_bundle(content: &str) -> Option<Vec<LrcLine>> {
             .or_else(|| parse_qrc(text))
     });
     let ordinary = plain.as_deref().and_then(parse_lrc);
-    let mut lines = match (timed, ordinary) {
-        (Some(mut timed), Some(ordinary)) => {
-            // The download writer omits untimed rows from the word track.
-            // Keep the full millisecond LRC timeline, not the rounded tail.
-            let mut i = 0;
-            let mut missing = Vec::new();
-            for row in ordinary {
-                while i < timed.len() && timed[i].time_ms < row.time_ms { i += 1; }
-                if i == timed.len() || timed[i].time_ms != row.time_ms { missing.push(row); }
-            }
-            if !missing.is_empty() {
-                timed.extend(missing);
-                timed.sort_unstable_by_key(|r| r.time_ms);
-            }
-            timed
-        }
-        (Some(rows), None) | (None, Some(rows)) => rows,
-        (None, None) => parse_lrc(tail)?,
+    let (mut lines, aliases) = match (timed, ordinary) {
+        (Some(timed), Some(ordinary)) => merge_original_tracks(timed, ordinary),
+        (Some(rows), None) | (None, Some(rows)) => (rows, Vec::new()),
+        (None, None) => (parse_lrc(tail)?, Vec::new()),
     };
-    attach_secondary(&mut lines, translation.as_deref(), false);
-    attach_secondary(&mut lines, romanization.as_deref(), true);
+    attach_secondary(&mut lines, translation.as_deref(), false, &aliases);
+    attach_secondary(&mut lines, romanization.as_deref(), true, &aliases);
     Some(lines)
 }
 
@@ -1297,7 +1372,7 @@ pub fn parse_ttml(content: &str) -> Option<Vec<LrcLine>> {
 pub(crate) fn parse_authorized_lyrics(
     lyrics: &meliora_core::online_sources::lx_resolver::LxLyrics,
 ) -> Option<Vec<LrcLine>> {
-    let mut lines = lyrics
+    let timed = lyrics
         .word_timing
         .as_deref()
         .and_then(|text| {
@@ -1307,17 +1382,24 @@ pub(crate) fn parse_authorized_lyrics(
                 .or_else(|| parse_yrc(text))
                 .or_else(|| parse_qrc(text))
                 .or_else(|| super::krc::parse_krc(text))
-        })
-        .or_else(|| parse_ttml(&lyrics.lyric))
+        });
+    let mut aliases = Vec::new();
+    let mut lines = if let Some(timed) = timed {
+        if let Some(ordinary) = parse_lrc(&lyrics.lyric) {
+            let (merged, mapped) = merge_original_tracks(timed, ordinary);
+            aliases = mapped;
+            merged
+        } else { timed }
+    } else { parse_ttml(&lyrics.lyric)
         .or_else(|| parse_awlrc_bundle(&lyrics.lyric))
         .or_else(|| parse_kuwo_timed(&lyrics.lyric))
         .or_else(|| parse_lxlyric(&lyrics.lyric))
         .or_else(|| parse_yrc(&lyrics.lyric))
         .or_else(|| parse_qrc(&lyrics.lyric))
         .or_else(|| parse_lrc(&lyrics.lyric))
-        .or_else(|| super::krc::parse_krc(&lyrics.lyric))?;
-    attach_secondary(&mut lines, lyrics.translation.as_deref(), false);
-    attach_secondary(&mut lines, lyrics.romanization.as_deref(), true);
+        .or_else(|| super::krc::parse_krc(&lyrics.lyric))? };
+    attach_secondary(&mut lines, lyrics.translation.as_deref(), false, &aliases);
+    attach_secondary(&mut lines, lyrics.romanization.as_deref(), true, &aliases);
     Some(lines)
 }
 
@@ -1347,6 +1429,54 @@ mod awlrc_bundle_tests {
         assert!(parsed[1].translation.is_none());
         assert_eq!(parsed[1].romanization.as_deref(),Some("di er hang"));
         assert_eq!(parsed[1].words[0].time_ms,3009);
+    }
+    #[test]
+    fn different_provider_clocks_merge_same_original_and_attach_subtitles() {
+        let doc = pack(&[
+            ("lrc", "[00:01.010]Sample A\n[00:01.490]Sample A\n[00:04.200]Sample A\n[00:06.000]Counter voice\n[00:08]Untimed"),
+            ("awlrc", "[00:01.110]<0,140>Sample <140,90>A\n[00:01.490]<0,200>Sample A\n[00:04.420]<0,120>Sample A\n[00:06]<0,100>Main voice"),
+            ("tlrc", "[00:01.010]样本甲\n[00:01.490]快速重复\n[00:04.420]后续重复\n[00:08]非逐字"),
+            ("rlrc", "[00:04.200]reading"),
+        ], "");
+        let rows = parse_awlrc_bundle(&doc).unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].time_ms, 1110);
+        assert_eq!(rows[0].words[1].time_ms, 1250);
+        assert_eq!(rows[0].translation.as_deref(), Some("样本甲"));
+        assert_eq!(rows[1].translation.as_deref(), Some("快速重复"));
+        assert_eq!(rows[2].time_ms, 4420);
+        assert_eq!(rows[2].translation.as_deref(), Some("后续重复"));
+        assert_eq!(rows[2].romanization.as_deref(), Some("reading"));
+        assert_eq!(rows[3].text.as_str(), "Main voice");
+        assert_eq!(rows[4].text.as_str(), "Counter voice");
+        assert_eq!(rows[5].translation.as_deref(), Some("非逐字"));
+    }
+    #[test]
+    fn provider_spacing_around_punctuation_and_cjk_does_not_duplicate_originals() {
+        let doc = pack(&[
+            ("lrc", "[00:01.100]Sample, word\n[00:03.000]合 成！\n[00:05.000]ab c\n[00:09.000]x."),
+            ("awlrc", "[00:01]<0,100>Sample,<100,100>word\n[00:03.100]<0,100>合成！\n[00:05.100]<0,100>a bc\n[00:09.100]<0,100>x!"),
+        ], "");
+        let rows = parse_awlrc_bundle(&doc).unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].text.as_str(), "Sample,word");
+        assert_eq!(rows[1].text.as_str(), "合成！");
+        assert_eq!(rows[2].text.as_str(), "ab c");
+        assert_eq!(rows[3].text.as_str(), "a bc");
+        assert_eq!(rows[4].text.as_str(), "x.");
+        assert_eq!(rows[5].text.as_str(), "x!");
+    }
+
+    #[test]
+    fn ambiguous_cross_clock_subtitle_is_not_assigned_to_another_original() {
+        let doc = pack(&[
+            ("lrc", "[00:01.100]A\n[00:01.300]B"),
+            ("awlrc", "[00:01.000]<0,100>A\n[00:01.100]<0,100>B"),
+            ("tlrc", "[00:01.100]ambiguous"),
+        ], "");
+        let rows = parse_awlrc_bundle(&doc).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.translation.is_none()));
     }
     #[test]
     fn partial_word_track_keeps_the_ordinary_lines_and_their_translation() {

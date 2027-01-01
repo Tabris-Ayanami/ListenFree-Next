@@ -1885,23 +1885,11 @@ impl DynamicCoverHub {
 }
 
 #[cfg(windows)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TrackQuery {
-    epoch: u64,
-    path: Option<PathBuf>,
-    title: String,
-    artist: String,
-    album: String,
-}
-
-#[cfg(windows)]
 #[derive(Default)]
 pub(super) struct DynamicCoverController {
-    query: Option<TrackQuery>,
-    resolved_path: Option<PathBuf>,
-    resolve_done: bool,
-    resolve_task: Option<Task<()>>,
-    resolve_generation: u64,
+    // The hub is the sole resolver. A revision changes whenever the matched
+    // current-track video changes, including settings disable/re-enable.
+    revision: Option<u64>,
     worker: Option<Worker>,
     wake_task: Option<Task<()>>,
     worker_generation: u64,
@@ -1913,7 +1901,7 @@ pub(super) struct DynamicCoverController {
 #[cfg(windows)]
 impl DynamicCoverController {
     /// Suspends active decoding and releases any retained GPU frame via `cx.defer`.
-    /// Preserves the resolved path so reopening or finishing a brief transition resumes cleanly.
+    /// Preserves the matched revision and position for brief transitions.
     pub fn suspend(&mut self, cx: &mut App) {
         self.worker_generation = 0;
         self.wake_task = None;
@@ -1937,15 +1925,11 @@ impl DynamicCoverController {
         }
     }
 
-    /// Full teardown on `ImmersiveView::deactivate()`: stops decoding, cancels any
-    /// in-flight network/sidecar lookup, and drops the retained GPU tile.
+    /// Full teardown on `ImmersiveView::deactivate()`: stops this decoder and
+    /// drops its frame. The shared hub can continue serving the island.
     pub fn reset(&mut self, cx: &mut App) {
         self.suspend(cx);
-        self.resolve_task = None;
-        self.resolve_generation = self.resolve_generation.wrapping_add(1);
-        self.query = None;
-        self.resolved_path = None;
-        self.resolve_done = false;
+        self.revision = None;
         self.resume_ms = 0;
         self.failed = false;
     }
@@ -1968,14 +1952,9 @@ impl DynamicCoverController {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
-        epoch: u64,
-        track_path: Option<PathBuf>,
-        title: &str,
-        artist: &str,
-        album: &str,
+        playing: bool,
         window: &mut Window,
         cx: &mut Context<ImmersiveView>,
     ) -> Option<Arc<RenderImage>> {
@@ -1990,74 +1969,32 @@ impl DynamicCoverController {
             return None;
         };
 
-        let next_query = TrackQuery {
-            epoch,
-            path: track_path,
-            title: title.to_owned(),
-            artist: artist.to_owned(),
-            album: album.to_owned(),
-        };
-        let same_epoch = self.query.as_ref().is_some_and(|q| q.epoch == epoch);
-        if !same_epoch {
+        // Island, shared-cover morph, and detail all consume the same
+        // identity-validated match. Never start a second network/sidecar
+        // resolution from the detail renderer while the hub is pending.
+        let Some(ready) = ready_for_current(cx) else {
             self.suspend_with_window(window, cx);
-            self.resolve_task = None;
-            self.resolve_generation = self.resolve_generation.wrapping_add(1);
-            self.resolved_path = None;
-            self.resolve_done = false;
+            self.revision = None;
             self.resume_ms = 0;
             self.failed = false;
-            self.query = Some(next_query.clone());
-        } else if self.resolved_path.is_none() && self.query.as_ref() != Some(&next_query) {
-            // Metadata (artist/album) arrived after Frame 0; re-trigger resolution cleanly.
-            self.resolve_task = None;
-            self.resolve_generation = self.resolve_generation.wrapping_add(1);
-            self.resolve_done = false;
-            self.query = Some(next_query.clone());
+            return None;
+        };
+        if self.revision != Some(ready.revision) {
+            self.suspend_with_window(window, cx);
+            self.revision = Some(ready.revision);
+            self.resume_ms = 0;
+            self.failed = false;
         }
 
-        // Check DynamicCoverHub BEFORE starting any resolve_task so already-resolved
-        // motion artwork starts Worker::start_loop on Frame 0 with zero redundant lookup.
-        let hub_ready = next_query
-            .path
-            .as_deref()
-            .and_then(|p| ready_for_path(p, cx));
-        let hub_poster = hub_ready.as_ref().map(|r| r.poster_frame.clone());
-        if self.resolved_path.is_none()
-            && let Some(ready) = hub_ready
-        {
-            self.resolve_task = None;
-            self.resolve_generation = self.resolve_generation.wrapping_add(1);
-            self.resolve_done = true;
-            self.resolved_path = Some(ready.mp4_path);
-        }
-
-        if !self.resolve_done && self.resolve_task.is_none() {
-            let generation = self.resolve_generation;
-            let q = next_query;
-            self.resolve_task = Some(cx.spawn(async move |weak, cx| {
-                let job = meliora_core::RUNTIME.spawn(async move {
-                    resolve_dynamic_cover_path(q.path, q.artist, q.album, q.title).await
-                });
-                struct AbortOnDrop(tokio::task::AbortHandle);
-                impl Drop for AbortOnDrop {
-                    fn drop(&mut self) {
-                        self.0.abort();
-                    }
-                }
-                let _abort = AbortOnDrop(job.abort_handle());
-                let resolved = job.await.ok().flatten();
-                let _ = weak.update(cx, |this, cx| {
-                    if this.dynamic_cover.resolve_generation != generation {
-                        return;
-                    }
-                    this.dynamic_cover.resolve_task = None;
-                    this.dynamic_cover.resolve_done = true;
-                    this.dynamic_cover.resolved_path = resolved;
-                    if this.dynamic_cover.resolved_path.is_some() {
-                        cx.notify();
-                    }
-                });
-            }));
+        if !playing {
+            // Pause decoding without dropping the last matching dynamic frame.
+            // The platter's angle is frozen by DiscMotion independently.
+            if let Some(worker) = self.worker.take() {
+                self.resume_ms = worker.position_ms();
+            }
+            self.worker_generation = 0;
+            self.wake_task = None;
+            return self.frame.clone().or_else(|| Some(ready.poster_frame.clone()));
         }
 
         if let Some(worker) = &self.worker {
@@ -2081,37 +2018,40 @@ impl DynamicCoverController {
         }
 
         if self.worker.is_none() && !self.failed {
-            if let Some(path) = self.resolved_path.clone() {
-                match Worker::start_loop(path, Clock::new(self.resume_ms, true, 0, Instant::now()), hwnd) {
-                    Ok((worker, mut rx)) => {
-                        self.worker = Some(worker);
-                        self.worker_generation = WORKER_GENERATION.fetch_add(1, Ordering::Relaxed);
-                        let generation = self.worker_generation;
-                        self.wake_task = Some(cx.spawn(async move |weak, cx| {
-                            while rx.next().await.is_some() {
-                                if weak
-                                    .update(cx, |this, cx| {
-                                        this.dynamic_cover.retire_if_terminal(generation, cx);
-                                        cx.notify();
-                                    })
-                                    .is_err()
-                                {
-                                    break;
-                                }
+            match Worker::start_loop(
+                ready.mp4_path.clone(),
+                Clock::new(self.resume_ms, true, 0, Instant::now()),
+                hwnd,
+            ) {
+                Ok((worker, mut rx)) => {
+                    self.worker = Some(worker);
+                    self.worker_generation = WORKER_GENERATION.fetch_add(1, Ordering::Relaxed);
+                    let generation = self.worker_generation;
+                    self.wake_task = Some(cx.spawn(async move |weak, cx| {
+                        while rx.next().await.is_some() {
+                            if weak
+                                .update(cx, |this, cx| {
+                                    this.dynamic_cover.retire_if_terminal(generation, cx);
+                                    cx.notify();
+                                })
+                                .is_err()
+                            {
+                                break;
                             }
-                        }));
-                    }
-                    Err(_) => {
-                        // Silent fallback to static artwork.
-                        self.failed = true;
-                    }
+                        }
+                    }));
+                }
+                Err(_) => {
+                    // Keep the already matched dynamic poster if video startup fails.
+                    self.failed = true;
                 }
             }
         }
 
-        self.frame
-            .clone()
-            .or_else(|| (!self.failed).then_some(hub_poster).flatten())
+        // The known-good hub poster is the first dynamic frame, even when
+        // decoder startup temporarily fails. Static cover remains the fallback
+        // only when there is no valid dynamic match.
+        self.frame.clone().or_else(|| Some(ready.poster_frame.clone()))
     }
 }
 
@@ -2124,14 +2064,9 @@ impl DynamicCoverController {
     pub fn suspend(&mut self, _cx: &mut App) {}
     pub fn suspend_with_window(&mut self, _window: &mut Window, _cx: &mut App) {}
     pub fn reset(&mut self, _cx: &mut App) {}
-    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
-        _epoch: u64,
-        _track_path: Option<PathBuf>,
-        _title: &str,
-        _artist: &str,
-        _album: &str,
+        _playing: bool,
         _window: &mut Window,
         _cx: &mut Context<ImmersiveView>,
     ) -> Option<Arc<RenderImage>> {

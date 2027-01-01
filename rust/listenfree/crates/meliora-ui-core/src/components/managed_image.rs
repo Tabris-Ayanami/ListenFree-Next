@@ -1558,6 +1558,7 @@ pub struct ManagedImage {
     cache: ImageCacheMode,
     capture_current: Option<CurrentArtwork>,
     fallback_frame: Option<Arc<RenderImage>>,
+    handoff_current: Option<(CurrentArtwork, Arc<Path>)>,
     disc_texture: Option<(f32,bool)>,
     right_fade: f32,
 }
@@ -1574,6 +1575,21 @@ impl ManagedImage {
     /// image while the same artwork's larger render-cache image decodes.
     pub fn fallback_frame(mut self, frame: Option<Arc<RenderImage>>) -> Self {
         self.fallback_frame=frame; self
+    }
+    /// Shared artwork handoff for a moving cover. Resolve the fallback in
+    /// paint, not in render: the preceding cover may publish its decoded
+    /// frame after this element was laid out. The active track must still
+    /// match, even if the image key itself happens to be repeated.
+    pub fn handoff_current(mut self, current: CurrentArtwork, path: Option<Arc<Path>>) -> Self {
+        self.handoff_current = path.map(|path| (current, path));
+        self
+    }
+    fn handoff_frame(&self) -> Option<Arc<RenderImage>> {
+        let (current, path) = self.handoff_current.as_ref()?;
+        if current.0.borrow().track_path.as_deref() != Some(path.as_ref()) {
+            return None;
+        }
+        current.for_current_track(&self.key, Some(path.as_ref()))
     }
     /// Circular cover with GPU UV rotation. Request the next animation frame
     /// only after actual artwork is available, so missing covers never spin
@@ -1753,8 +1769,13 @@ impl Element for ManagedImage {
 
         if let Some(image) = image.as_ref() {
             if let Some(current)=&self.capture_current { current.publish(&self.key,image); }
+            if let Some((current, path)) = &self.handoff_current {
+                if current.0.borrow().track_path.as_deref() == Some(path.as_ref()) {
+                    current.publish(&self.key, image);
+                }
+            }
         }
-        if let Some(image) = image.or_else(||self.fallback_frame.clone()) {
+        if let Some(image) = image.or_else(||self.handoff_frame()).or_else(||self.fallback_frame.clone()) {
             let image_size = image.size(0);
             let new_bounds = self.object_fit.get_bounds(bounds, image_size);
             let mut corners = Corners::default();
@@ -1785,6 +1806,7 @@ pub fn managed_image(id: impl Into<ElementId>, key: ManagedImageKey) -> ManagedI
         cache: ImageCacheMode::RenderCache,
         capture_current: None,
         fallback_frame: None,
+        handoff_current: None,
         disc_texture: None,
         right_fade: 0.0,
     }
@@ -1851,6 +1873,26 @@ mod tests {
         // set_track with a new path clears the old frame immediately.
         holder.set_track(Some(path_b));
         assert!(holder.for_key(&ManagedImageKey::Track(7)).is_none());
+    }
+
+    #[test]
+    fn moving_cover_handoff_observes_late_publish_and_rejects_track_change() {
+        let holder = CurrentArtwork::default();
+        let path = Path::new("D:/music/a.flac");
+        holder.set_track(Some(path));
+        let art = managed_image("vinyl-cover", ManagedImageKey::track_file(path))
+            .handoff_current(holder.clone(), Some(Arc::from(path)));
+        assert!(art.handoff_frame().is_none());
+        let frame = Arc::new(RenderImage::new(smallvec![image::Frame::new(
+            image::RgbaImage::new(2, 2)
+        )]));
+        // Predecessor publishes after the destination's render/layout pass.
+        holder.publish(&ManagedImageKey::Track(7), &frame);
+        assert!(Arc::ptr_eq(&art.handoff_frame().unwrap(), &frame));
+        // In a rapid next-track / reverse transition we never pick up its art.
+        holder.set_track(Some(Path::new("D:/music/b.flac")));
+        holder.publish(&ManagedImageKey::Track(8), &frame);
+        assert!(art.handoff_frame().is_none());
     }
 
     #[test]

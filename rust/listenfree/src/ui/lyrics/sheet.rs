@@ -83,9 +83,15 @@ impl Metrics {
                 center: f.height * f.ratio,
             })
         });
-        let raw = anchor.map_or(-half, |a| {
-            self.top(a.index, f) + self.height(a.index) * 0.5 - a.center
-        });
+        let raw = if let Some(before) = f.interlude.filter(|_| manual.is_none()) {
+            // The dots occupy their own gap immediately above the upcoming
+            // lyric. Follow that gap's center, not the previous sung line.
+            self.top(before, f) - INTERLUDE_HEIGHT as f64 * 0.5 - f.height * f.ratio
+        } else {
+            anchor.map_or(-half, |a| {
+                self.top(a.index, f) + self.height(a.index) * 0.5 - a.center
+            })
+        };
         raw.clamp(-half, self.top(f.count, f) - GAP - half)
     }
 
@@ -489,7 +495,7 @@ mod tests {
         f.interlude = Some(55);
         sheet.layout(f, mixed);
         let before = y(&sheet, 55);
-        assert_eq!(before, 410. + 64. + 18. + INTERLUDE_HEIGHT);
+        assert_eq!(before, 410. + INTERLUDE_HEIGHT * 0.5);
         f.focus = Some(55);
         f.interlude = None;
         sheet.layout(f, mixed);

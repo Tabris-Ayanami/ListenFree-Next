@@ -160,20 +160,23 @@ fn solid_surface_palette(p: CoverPalette) -> [Rgba; 3] {
     [p.solid_bg, p.solid_glow, p.accent_dark]
 }
 
+fn next_interlude_lyric(lines: &[crate::ui::lyrics::lrc::LrcLine], current: Option<usize>) -> usize {
+    let from = current.map_or(0, |i| i + 1).min(lines.len());
+    lines[from..].iter().position(|line| !line.text.trim().is_empty() && !line.is_bg)
+        .map_or(lines.len(), |offset| from + offset)
+}
+
 fn interlude_gap_for_next(
     lines: &[crate::ui::lyrics::lrc::LrcLine],
     next_idx: usize,
 ) -> Option<(u64, u64)> {
     let next = lines.get(next_idx)?;
-    let prev_end_ms = if next_idx == 0 {
-        0u64
-    } else {
-        let prev = lines.get(next_idx - 1)?;
-        prev.words
-            .last()
+    let prev_end_ms = lines[..next_idx].iter().rev()
+        .find(|line| !line.text.trim().is_empty() && !line.is_bg)
+        .map_or(0, |prev| prev.words.iter()
             .map(|w| w.time_ms.saturating_add(w.duration_ms))
-            .unwrap_or_else(|| prev.time_ms.saturating_add(2_500))
-    };
+            .max()
+            .unwrap_or_else(|| prev.time_ms.saturating_add(2_500)));
     if next.time_ms >= prev_end_ms.saturating_add(5_000) {
         Some((prev_end_ms.saturating_add(450), next.time_ms.saturating_sub(350)))
     } else {
@@ -1259,7 +1262,7 @@ impl ClassicLyricsView {
                     });
 
                 let interlude_changed = this.parsed.as_ref().is_some_and(|lines| {
-                    let next_idx = new_line.map_or(0, |i| i + 1);
+                    let next_idx = next_interlude_lyric(lines, new_line);
                     let Some((start, end)) = interlude_gap_for_next(lines, next_idx) else {
                         return false;
                     };
@@ -1488,14 +1491,19 @@ impl Render for ClassicLyricsView {
         let running = self.word_clock_running(cx);
         self.karaoke_clock.set_playing(running, blur_frame_time);
         self.karaoke_clock.advance(blur_frame_time);
+        let next_index = self.parsed.as_ref().map_or(0, |lines| next_interlude_lyric(lines, self.current_line));
+        let gap = self.parsed.as_ref()
+            .and_then(|lines| interlude_gap_for_next(lines, next_index))
+            .filter(|&(start, end)| self.position_ms >= start && self.position_ms < end);
+        let sung_focus = if gap.is_some() { None } else { self.current_line };
         self.blur_motion.update(
-            self.parsed.as_ref().map_or(0, |lines| lines.len()), self.current_line,
+            self.parsed.as_ref().map_or(0, |lines| lines.len()), sung_focus,
             panel_width, lyric_display.inactive_blur && lyric_display.inactive_blur_strength > 0,
             reduced_motion, blur_frame_time,
         );
         // Playback focus is decoupled from manual scroll browsing so active
         // highlight and karaoke progress continue advancing while scrolling.
-        let focused = self.blur_motion.focus(self.current_line);
+        let focused = self.blur_motion.focus(sung_focus);
         self.line_focus.retarget(focused, reduced_motion || !*self.visible.read(cx), blur_frame_time);
         if !reduced_motion && (self.needs_animation_frame() || self.word_frame_needed()) {
             self.schedule_follow_frame(window, cx);
@@ -1509,9 +1517,6 @@ impl Render for ClassicLyricsView {
 
             let lines = self.parsed.as_deref().map(Vec::as_slice).unwrap_or_default();
             let has_duet = self.viewport.has_duet(lines);
-            let next_index = focused.map_or(0, |i| i + 1);
-            let gap = interlude_gap_for_next(lines, next_index)
-                .filter(|&(start, end)| self.position_ms >= start && self.position_ms < end);
             let lyrics_list = self.viewport.element(LyricPlayback {
                 lines, focus: focused, position_ms: self.position_ms, playing,
                 interlude: gap.map(|_| next_index), options: lyric_display, now: blur_frame_time,
@@ -1599,7 +1604,7 @@ impl Render for ClassicLyricsView {
                             .absolute()
                             .left(px(18.0))
                             .right(px(18.0))
-                            .top(px(-INTERLUDE_HEIGHT + ROW_VERTICAL_PAD))
+                            .top(px(-INTERLUDE_HEIGHT + (INTERLUDE_HEIGHT - 10.0) * 0.5))
                             .flex()
                             .items_center()
                             .gap(px(10.0))
@@ -1614,7 +1619,7 @@ impl Render for ClassicLyricsView {
                 let row_opacity = focus.row_opacity(karaoke) * if line.is_bg { 0.78 } else { 1.0 };
                 let row = div()
                     .id(("classic-lyric", idx))
-                    .opacity(row_opacity)
+                    .relative()
                     .w_full()
                     .px(px(18.0))
                     .py(px(ROW_VERTICAL_PAD))
@@ -1638,7 +1643,7 @@ impl Render for ClassicLyricsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(text_color)
                     .children(interlude_dots)
-                    .child(LyricGroup {
+                    .child(div().w_full().opacity(row_opacity).child(LyricGroup {
                         options: lyric_options, alignment: row_alignment, duet: has_duet,
                         scale, blur: blur_radius, color: text_color, secondary: translation_color,
                         sweep: draw_words.then(|| Sweep {
@@ -1646,7 +1651,7 @@ impl Render for ClassicLyricsView {
                             foreground: word_foreground, halo_color: theme_lyric,
                             animation: !reduced_motion, karaoke: lyric_options.karaoke,
                         }),
-                    }.render(line))
+                    }.render(line)))
                     .into_any_element();
                 lyric_edge::wrap_row(row, viewport, lyric_options.primary_size())
             });
@@ -4237,19 +4242,25 @@ impl ImmersiveView {
                 cover_in_transition: self.cover_in_transition,
                 image_key: image_key.clone(),
                 image_gen,
-                track_path: current_track_path.clone(),
+                track_path: current_track_path.as_deref().map(Arc::from),
                 dynamic_cover_frame: dynamic_cover_frame.clone(),
                 halo_primary,
                 halo_secondary,
             };
-            self.vinyl_disc.update(cx, |view, cx| view.sync_props(props, cx));
+            let handoff = self.vinyl_disc.update(cx, |view, cx| view.sync_props(props, cx));
             div()
                 .absolute()
                 .inset_0()
-                .child(
+                .child(if self.cover_in_transition || handoff {
+                    // Do not replay the hidden center at handoff, or replay
+                    // a scene referring to a video frame retired by the decoder.
+                    // Resume the isolated cache between new video frames.
+                    self.vinyl_disc.clone().into_any_element()
+                } else {
                     gpui::AnyView::from(self.vinyl_disc.clone())
-                        .cached(gpui::StyleRefinement::default().size_full()),
-                )
+                        .cached(gpui::StyleRefinement::default().size_full())
+                        .into_any_element()
+                })
                 .into_any_element()
         } else if overflow {
             let r = geo.artwork;
@@ -6620,23 +6631,7 @@ impl Render for ImmersiveView {
             && self.dynamic_artwork_enabled
             && *self.playback_state.read(cx) != PlaybackState::Stopped;
         let dynamic_cover_frame = if dynamic_cover_allowed {
-            let track_path = self
-                .current_track
-                .read(cx)
-                .as_ref()
-                .map(|t| t.get_path().clone());
-            let title = self.track_name.clone().unwrap_or_default();
-            let artist = self.artist_name.clone().unwrap_or_default();
-            let album = self.album_name.clone().unwrap_or_default();
-            self.dynamic_cover.render(
-                self.track_epoch,
-                track_path,
-                title.as_ref(),
-                artist.as_ref(),
-                album.as_ref(),
-                window,
-                cx,
-            )
+            self.dynamic_cover.render(playing, window, cx)
         } else {
             self.dynamic_cover.suspend_with_window(window, cx);
             None
