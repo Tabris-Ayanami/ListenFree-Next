@@ -17,13 +17,13 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_COMMIT: 6de8e618b6a40e8356aa8b36bfc7f827ec551f7d
+      RELEASE_COMMIT: c94137cfc431aa2b3fb5a65055491cbac6a7fc91
       RELEASE_TAG: v1.4.0
     steps:
       - name: Check out exact approved v1.4 source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 6de8e618b6a40e8356aa8b36bfc7f827ec551f7d
+          ref: c94137cfc431aa2b3fb5a65055491cbac6a7fc91
           persist-credentials: false
       - name: Install pinned Rust toolchain
         shell: pwsh
