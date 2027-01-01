@@ -10,12 +10,12 @@ concurrency:
   group: listenfree-release-v1.4.0
   cancel-in-progress: false
 jobs:
-  build-and-release:
+  build-and-test:
     if: github.repository == 'Tabris-Ayanami/ListenFree-Next' && github.ref == 'refs/heads/main' && github.event.repository.private == false
     runs-on: windows-2025
     timeout-minutes: 90
     permissions:
-      contents: write
+      contents: read
     env:
       RELEASE_COMMIT: c94137cfc431aa2b3fb5a65055491cbac6a7fc91
       RELEASE_TAG: v1.4.0
@@ -41,19 +41,6 @@ jobs:
           python.exe scripts/test-continuous-corner-geometry.py
           if ($LASTEXITCODE) { throw 'Corner geometry test failed' }
           ./scripts/build-listenfree-windows.ps1 -Stable -Profile release -Jobs 3 -OutputDirectory artifacts/v1-bundle
-      - name: Test update transport, lyrics, immersive and shared cover
-        shell: pwsh
-        working-directory: rust/listenfree
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($filter in @('release_check::','ui::lyrics::','vinyl_disc::tests','header_visibility_tests')) {
-            cargo +1.100.1-x86_64-pc-windows-msvc test --release --locked --no-default-features --features online_sources --target x86_64-pc-windows-msvc --bin meliora $filter -j 2
-            if ($LASTEXITCODE) { throw "Product regression failed: $filter" }
-          }
-          foreach ($filter in @('moving_cover_handoff','components::menu::context_icon_tests')) {
-            cargo +1.100.1-x86_64-pc-windows-msvc test --release --locked --features online_sources --target x86_64-pc-windows-msvc -p meliora-ui-core --lib $filter -j 2
-            if ($LASTEXITCODE) { throw "UI regression failed: $filter" }
-          }
       - name: Package stable binaries using Inno Setup
         shell: pwsh
         run: |
@@ -69,6 +56,53 @@ jobs:
           $digest = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
           if ((Get-Content artifacts/v1-installer/SHA256SUMS.txt -Raw).Trim() -ne "$digest  $($setup.Name)") { throw 'Checksum mismatch' }
           Write-Host "Verified installer: $($setup.Name), $($setup.Length) bytes, SHA-256 $digest"
+      - name: Preserve exact installer for publishing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: listenfree-v1.4.0-verified-installer
+          path: |
+            artifacts/v1-installer/ListenFree-Next-v1.4.0-windows-x64-setup.exe
+            artifacts/v1-installer/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Test update transport, lyrics, immersive and shared cover
+        shell: pwsh
+        working-directory: rust/listenfree
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($filter in @('release_check::','ui::lyrics::','vinyl_disc::tests','header_visibility_tests')) {
+            cargo +1.100.1-x86_64-pc-windows-msvc test --release --locked --no-default-features --features online_sources --target x86_64-pc-windows-msvc --bin meliora $filter -j 2
+            if ($LASTEXITCODE) { throw "Product regression failed: $filter" }
+          }
+          foreach ($filter in @('moving_cover_handoff','components::menu::context_icon_tests')) {
+            cargo +1.100.1-x86_64-pc-windows-msvc test --release --locked --features online_sources --target x86_64-pc-windows-msvc -p meliora-ui-core --lib $filter -j 2
+            if ($LASTEXITCODE) { throw "UI regression failed: $filter" }
+          }
+  publish:
+    needs: build-and-test
+    if: github.repository == 'Tabris-Ayanami/ListenFree-Next' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_COMMIT: c94137cfc431aa2b3fb5a65055491cbac6a7fc91
+      RELEASE_TAG: v1.4.0
+    steps:
+      - name: Download installer from successful build and test job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: listenfree-v1.4.0-verified-installer
+          path: artifacts/v1-installer
+      - name: Re-verify transferred package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-Item -LiteralPath artifacts/v1-installer/ListenFree-Next-v1.4.0-windows-x64-setup.exe
+          $digest = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
+          if ((Get-Content artifacts/v1-installer/SHA256SUMS.txt -Raw).Trim() -ne "$digest  $($setup.Name)") { throw 'Transferred checksum mismatch' }
+          Write-Host "Verified transferred installer: $($setup.Name), $($setup.Length) bytes, SHA-256 $digest"
       - name: Upload draft and publish only verified installer
         shell: pwsh
         env:
