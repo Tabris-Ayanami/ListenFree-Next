@@ -1,0 +1,48 @@
+name: Check Windows single-contour frame
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-window-frame.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-check:
+    if: github.repository == 'Tabris-Ayanami/ListenFree-Next' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact patched platform source and corner geometry
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/prepare-listenfree-gpui.ps1
+          python.exe scripts/test-continuous-corner-geometry.py
+          if ($LASTEXITCODE) { throw 'Corner geometry regression failed' }
+      - name: Check changed Windows platform and application with MSVC and HLSL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio not found' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -no_logo'
+          if ($env:WindowsSdkVerBinPath) {
+            $sdk = Join-Path $env:WindowsSdkVerBinPath 'x64'
+            $env:PATH = "$sdk;$env:PATH"
+            $fxc = Join-Path $sdk 'fxc.exe'
+            if (Test-Path -LiteralPath $fxc) { $env:GPUI_FXC_PATH = $fxc }
+          }
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          $env:MELIORA_RELEASE_CHANNEL = 'dev'
+          $env:MELIORA_VERSION_ID = (git rev-parse --short=12 HEAD).Trim()
+          Push-Location rust/listenfree
+          try {
+            cargo +1.100.1-x86_64-pc-windows-msvc check --locked --no-default-features --features online_sources --target x86_64-pc-windows-msvc --bin meliora -j 3
+            if ($LASTEXITCODE) { throw 'Native Windows check failed' }
+          } finally { Pop-Location }

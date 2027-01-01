@@ -5483,6 +5483,128 @@ index ba71c34..200474b 100644
              }
          }
      }
+diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+index 57a7689..b590b81 100644
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -107,6 +107,10 @@ impl WindowsWindowInner {
+             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
+             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
+             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
++            // The no-redirection DirectComposition swapchain owns every
++            // client pixel. Never erase a transparent corner with the class
++            // background brush (black), including during live resize.
++            WM_ERASEBKGND if self.custom_client_frame => Some(1),
+             WM_PAINT => self.handle_paint_msg(handle),
+             WM_CLOSE => self.handle_close_msg(),
+             WM_DESTROY => self.handle_destroy_msg(handle),
+@@ -783,6 +787,13 @@ impl WindowsWindowInner {
+         wparam: WPARAM,
+         lparam: LPARAM,
+     ) -> Option<isize> {
++        // Full-client sizing removes all three remaining nonclient resize
++        // strips as well as the caption. Preserve the existing maximized
++        // work-area insets and fullscreen path. The resize hit test below
++        // supplies all eight grips without relying on a painted OS border.
++        if self.custom_client_frame && !self.state.is_maximized() && !self.state.is_fullscreen() {
++            return Some(0);
++        }
+         if !self.hide_title_bar || self.state.is_fullscreen() || wparam.0 == 0 {
+             return None;
+         }
+@@ -886,7 +897,9 @@ impl WindowsWindowInner {
+         let is_maximized = self.state.is_maximized();
+         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
+         self.state.scale_factor.set(new_scale_factor);
+-        self.state.border_offset.update(handle).log_err();
++        if !self.custom_client_frame {
++            self.state.border_offset.update(handle).log_err();
++        }
+ 
+         self.state
+             .direct_manipulation
+@@ -1003,6 +1016,18 @@ impl WindowsWindowInner {
+         };
+ 
+         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
++        if self.custom_client_frame && self.is_resizable && !self.state.is_maximized() {
++            let mut client = RECT::default();
++            if unsafe { GetClientRect(handle, &mut client) }.is_ok() {
++                if let Some(hit) = full_client_resize_hit_test(
++                    cursor_point.x, cursor_point.y, client.right, client.bottom,
++                    get_frame_thicknessx(dpi), get_frame_thicknessy(dpi),
++                ) {
++                    return Some(hit);
++                }
++            }
++            return drag_area;
++        }
+         if self.is_resizable
+             && !self.state.is_maximized()
+             && 0 <= cursor_point.y
+@@ -1215,7 +1240,9 @@ impl WindowsWindowInner {
+     ) -> Option<isize> {
+         if wparam.0 != 0 {
+             self.state.click_state.system_update(wparam.0);
+-            self.state.border_offset.update(handle).log_err();
++            if !self.custom_client_frame {
++                self.state.border_offset.update(handle).log_err();
++            }
+             // system settings may emit a window message which wants to take the refcell self.state, so drop it
+ 
+             self.system_settings().update(wparam.0);
+@@ -1755,6 +1782,51 @@ pub(crate) fn current_capslock() -> Capslock {
+ // borders on Windows:
+ // - SM_CXSIZEFRAME: The resize handle.
+ // - SM_CXPADDEDBORDER: Additional border space that isn't part of the resize handle.
++fn full_client_resize_hit_test(
++    x: i32, y: i32, width: i32, height: i32, frame_x: i32, frame_y: i32,
++) -> Option<isize> {
++    if x < 0 || y < 0 || x >= width || y >= height { return None; }
++    let frame_x = frame_x.max(1).min(width / 2);
++    let frame_y = frame_y.max(1).min(height / 2);
++    let left = x < frame_x;
++    let right = x >= width - frame_x;
++    let top = y < frame_y;
++    let bottom = y >= height - frame_y;
++    let hit = match (left, right, top, bottom) {
++        (true, _, true, _) => HTTOPLEFT,
++        (_, true, true, _) => HTTOPRIGHT,
++        (true, _, _, true) => HTBOTTOMLEFT,
++        (_, true, _, true) => HTBOTTOMRIGHT,
++        (true, _, _, _) => HTLEFT,
++        (_, true, _, _) => HTRIGHT,
++        (_, _, true, _) => HTTOP,
++        (_, _, _, true) => HTBOTTOM,
++        _ => return None,
++    };
++    Some(hit as isize)
++}
++
++#[cfg(test)]
++#[test]
++fn full_client_resize_handles_all_edges_without_native_border() {
++    for dpi_scale in [1, 2, 3] {
++        let (w, h, grip) = (800 * dpi_scale, 600 * dpi_scale, 8 * dpi_scale);
++        let hit = |x,y| full_client_resize_hit_test(x,y,w,h,grip,grip);
++        assert_eq!(hit(0,0), Some(HTTOPLEFT as isize));
++        assert_eq!(hit(w-1,0), Some(HTTOPRIGHT as isize));
++        assert_eq!(hit(0,h-1), Some(HTBOTTOMLEFT as isize));
++        assert_eq!(hit(w-1,h-1), Some(HTBOTTOMRIGHT as isize));
++        assert_eq!(hit(0,h/2), Some(HTLEFT as isize));
++        assert_eq!(hit(w-1,h/2), Some(HTRIGHT as isize));
++        assert_eq!(hit(w/2,0), Some(HTTOP as isize));
++        assert_eq!(hit(w/2,h-1), Some(HTBOTTOM as isize));
++        assert_eq!(hit(w/2,h/2), None);
++        assert_eq!(hit(-1,h/2), None);
++        assert_eq!(hit(w,h/2), None);
++        assert_eq!(hit(grip,grip), None);
++    }
++}
++
+ fn get_frame_thicknessx(dpi: u32) -> i32 {
+     let resize_frame_thickness = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) };
+     let padding_thickness = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
 index 579ac8d..2a9bd27 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
@@ -6144,30 +6266,90 @@ index 579ac8d..2a9bd27 100644
 +    return float4(input.ink.rgb,input.ink.a*(core*0.85+halo));
 +}
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index e4c49b7..67fc2c2 100644
+index e4c49b7..bb29b50 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
-@@ -1094,10 +1094,28 @@ impl PlatformWindow for WindowsWindow {
+@@ -105,6 +105,8 @@ pub(crate) struct WindowsWindowInner {
+     system_settings: WindowsSystemSettings,
+     pub(crate) handle: AnyWindowHandle,
+     pub(crate) hide_title_bar: bool,
++    /// DirectComposition owns the single window silhouette, not the DWM frame.
++    pub(crate) custom_client_frame: bool,
+     pub(crate) is_movable: bool,
+     pub(crate) is_resizable: bool,
+     pub(crate) is_minimizable: bool,
+@@ -295,6 +297,7 @@ impl WindowsWindowInner {
+             state,
+             handle: context.handle,
+             hide_title_bar: context.hide_title_bar,
++            custom_client_frame: context.custom_client_frame,
+             is_movable: context.is_movable,
+             is_resizable: context.is_resizable,
+             is_minimizable: context.is_minimizable,
+@@ -418,6 +421,7 @@ struct WindowCreateContext {
+     inner: Option<Result<Rc<WindowsWindowInner>>>,
+     handle: AnyWindowHandle,
+     hide_title_bar: bool,
++    custom_client_frame: bool,
+     display: WindowsDisplay,
+     is_movable: bool,
+     is_resizable: bool,
+@@ -492,6 +496,10 @@ impl WindowsWindow {
+             .as_ref()
+             .map(|titlebar| titlebar.appears_transparent)
+             .unwrap_or(true);
++        let client_decorated_main = params.kind == WindowKind::Normal
++            && hide_title_bar && params.is_resizable && parent_hwnd.is_none();
++        let custom_client_frame = client_decorated_main
++            && cfg!(not(feature = "wgpu")) && !disable_direct_composition;
+         let window_name = HSTRING::from(
+             params
+                 .titlebar
+@@ -539,6 +547,7 @@ impl WindowsWindow {
+             inner: None,
+             handle,
+             hide_title_bar,
++            custom_client_frame,
+             display,
+             is_movable: params.is_movable,
+             is_resizable: params.is_resizable,
+@@ -587,7 +596,14 @@ impl WindowsWindow {
+         register_drag_drop(&this)?;
+         set_non_rude_hwnd(hwnd, true);
+         configure_dwm_dark_mode(hwnd, appearance);
+-        this.state.border_offset.update(hwnd)?;
++        if client_decorated_main {
++            configure_client_window_outline(hwnd, custom_client_frame);
++        }
++        // Custom restored windows have a full-client rectangle; keeping a
++        // native inset here would add it again when saving/restoring bounds.
++        if !custom_client_frame {
++            this.state.border_offset.update(hwnd)?;
++        }
+         let placement = retrieve_window_placement(
+             hwnd,
+             display,
+@@ -1094,10 +1110,28 @@ impl PlatformWindow for WindowsWindow {
      fn draw(&self, scene: &Scene) {
          #[cfg(not(feature = "wgpu"))]
          {
 +            let appearance = self.state.background_appearance.get();
-+            let bounds = self.state.bounds();
-+            let work = self.state.display.get().visible_bounds();
-+            // Preserve fullscreen/maximized and OS-snapped edges. The 12px
-+            // tolerance covers Win32's nonclient resize border at mixed DPI.
-+            let near = |a: Pixels, b: Pixels| (a.as_f32() - b.as_f32()).abs() <= 12.0;
-+            let l = near(bounds.left(), work.left());
-+            let r = near(bounds.right(), work.right());
-+            let t = near(bounds.top(), work.top());
-+            let b = near(bounds.bottom(), work.bottom());
-+            let tiled = (l && r) || (t && b) || ((l || r) && (t || b));
-+            let radius = if self.hide_title_bar && self.is_resizable
-+                && self.parent_hwnd.is_none()
++            let radius = if self.custom_client_frame
 +                && appearance == WindowBackgroundAppearance::Opaque
-+                && !self.state.is_maximized() && !self.state.is_fullscreen() && !tiled
++                && !self.state.is_maximized()
++                && !self.state.is_fullscreen()
 +            {
-+                14.0 * self.state.scale_factor.get()
++                // Prefer the actual OS snap state. Only full-span tiles are
++                // detected on older platforms: a free window at a corner
++                // should not lose its rounded silhouette.
++                let tiled = window_is_arranged(self.hwnd).unwrap_or_else(|| {
++                    let bounds = self.state.bounds();
++                    let work = self.state.display.get().visible_bounds();
++                    let near = |a: Pixels, b: Pixels| (a.as_f32() - b.as_f32()).abs() <= 12.0;
++                    (near(bounds.left(), work.left()) && near(bounds.right(), work.right()))
++                        || (near(bounds.top(), work.top()) && near(bounds.bottom(), work.bottom()))
++                });
++                if tiled { 0.0 } else { 24.0 * self.state.scale_factor.get() }
 +            } else { 0.0 };
              self.state
                  .renderer
@@ -6177,3 +6359,44 @@ index e4c49b7..67fc2c2 100644
                  .log_err();
          }
  
+@@ -1673,6 +1707,40 @@ fn retrieve_window_placement(
+     Ok(placement)
+ }
+ 
++/// On Win11 the DWM border and its native rounding are independent from
++/// the client surface. Never combine a small native rounded outline with a
++/// larger custom transparent corner. The non-DComp fallback uses only DWM.
++fn configure_client_window_outline(hwnd: HWND, custom: bool) {
++    let preference = if custom { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
++    let border = DWMWA_COLOR_NONE;
++    unsafe {
++        let _ = DwmSetWindowAttribute(
++            hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
++            &preference as *const _ as *const _,
++            std::mem::size_of_val(&preference) as u32,
++        );
++        let _ = DwmSetWindowAttribute(
++            hwnd, DWMWA_BORDER_COLOR,
++            &border as *const _ as *const _,
++            std::mem::size_of_val(&border) as u32,
++        );
++    }
++}
++
++/// IsWindowArranged is exported by User32 on supported Windows 10/11 builds
++/// but is not linkable on every SDK. Resolve once, not on every frame.
++#[cfg(not(feature = "wgpu"))]
++fn window_is_arranged(hwnd: HWND) -> Option<bool> {
++    type IsWindowArrangedFn = unsafe extern "system" fn(HWND) -> BOOL;
++    static QUERY: std::sync::OnceLock<Option<IsWindowArrangedFn>> = std::sync::OnceLock::new();
++    let query = QUERY.get_or_init(|| unsafe {
++        let module = GetModuleHandleA(PCSTR::from_raw(c"user32.dll".as_ptr() as *const u8)).ok()?;
++        let raw = GetProcAddress(module, PCSTR::from_raw(c"IsWindowArranged".as_ptr() as *const u8))?;
++        Some(std::mem::transmute::<_, IsWindowArrangedFn>(raw))
++    });
++    query.map(|query| unsafe { query(hwnd).as_bool() })
++}
++
+ fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
+     let mut version = unsafe { std::mem::zeroed() };
+     let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };

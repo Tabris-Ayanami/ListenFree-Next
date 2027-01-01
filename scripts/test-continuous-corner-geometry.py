@@ -64,6 +64,23 @@ class ContinuousCorners(unittest.TestCase):
                     x = shadow_extent(y, radius, t)
                     self.assertAlmostEqual(contour(x, y, radius, t), 0., places=8)
 
+    def test_restored_window_radius_is_more_visible_and_dpi_scaled(self):
+        # The 24-DIP single contour replaces the former 14-DIP content mask
+        # nested inside the separate native DWM border. Compare the logical
+        # cutout on the diagonal and its device-pixel scale.
+        for scale in [1.0, 1.25, 1.5, 2.0]:
+            half = (800 * scale / 2, 600 * scale / 2)
+            old, new = 14 * scale, 24 * scale
+            old_extent = effective(old, half, smoothing(old, half))
+            extent = effective(new, half, smoothing(new, half))
+            cutout = extent * (1 - 2**(-.25))
+            self.assertGreater(cutout, old_extent * (1 - 2**(-.25)))
+            self.assertAlmostEqual(cutout / scale, 24 * 1.65 * (1 - 2**(-.25)))
+            # The new curve lies wholly within the framebuffer, and its
+            # diagonal join is exactly the fourth-order zero contour.
+            self.assertLess(extent, min(half))
+            self.assertAlmostEqual(contour(extent-cutout, extent-cutout, extent, 1.), 0.)
+
     def test_quartic_has_zero_curvature_at_join(self):
         r = 20.
         # At the tangency, halving v causes a ~16-fold decrease in inset
