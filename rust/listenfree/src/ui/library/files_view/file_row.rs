@@ -155,7 +155,7 @@ impl FileRowItem {
             ))
             .item(menu_item(
                 "files_multi_play_next",
-                None::<SharedString>,
+                Some(meliora_ui_core::components::icons::NEXT_TRACK),
                 tr!("PLAY_NEXT"),
                 {
                     let audio_items = audio_items.clone();
@@ -166,7 +166,7 @@ impl FileRowItem {
             ))
             .item(menu_item(
                 "files_multi_queue",
-                None::<SharedString>,
+                Some(meliora_ui_core::components::icons::PLUS),
                 trn!(
                     "ADD_N_TO_QUEUE",
                     "Add {{count}} track to queue",

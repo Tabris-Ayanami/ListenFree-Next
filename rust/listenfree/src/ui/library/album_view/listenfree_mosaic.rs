@@ -32,9 +32,9 @@
 //!   `.uncached()` when `albums.len() > 16` (matching QML `cache: false` on large
 //!   walls without thrashing `ManagedImage`'s 16-slot global LRU); smaller
 //!   libraries share decoded tiles across repeating modulo slots.
-//! - **Optical context menu**: the original QML GlassSurface geometry and
-//!   palette use the shared GPU backdrop material; only the menu extent is
-//!   sampled before rendering its sharp text and controls.
+//! - **Optical context menu**: original popup geometry and motion use the
+//!   same row chrome, semantic icons and GPU Popover as the song table; only
+//!   the menu extent is sampled before rendering sharp text and controls.
 //! - **Cursor & title clamp**: GPUI CE OpenHand/ClosedHand and 2-line clamp follow the original QML.
 //! - **Zero idle redraws**: `window.request_animation_frame()` is called only
 //!   while camera pan, expansion/collapse, round-button scale or the original
@@ -56,6 +56,8 @@ use gpui::{
     Styled, UniformListScrollHandle, Window, div, img, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder, px, rgb, rgba, uniform_list,
 };
+
+use meliora_ui_core::{components::menu::{context_menu_surface, menu_highlight, menu_icon_slot, menu_row_chrome, song_action_icon}, theme::Theme};
 
 use crate::ui::components::{
     icons::{LISTENFREE_HEART, LISTENFREE_HEART_FILLED, LISTENFREE_MUSIC, LISTENFREE_PLAY, icon},
@@ -1333,12 +1335,13 @@ impl ListenFreeAlbumMosaic {
         menu: &MosaicContextMenuState,
         viewport_w: f32,
         viewport_h: f32,
-        palette: MosaicPalette,
+        _palette: MosaicPalette,
         opacity: f32,
         interactive: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cfg = self.state.config();
+        let theme = cx.global::<Theme>().clone();
         let m = layout::compute_menu_layout(
             menu.cursor_x,
             menu.cursor_y,
@@ -1367,18 +1370,11 @@ impl ListenFreeAlbumMosaic {
                 format!("{}{}", item.label, if cfg.locale == MosaicLocale::ZhCn { "（待接入）" } else { " (N/A)" })
             } else { item.label.to_owned() };
             let destructive = item.destructive;
-            let hover_rgba = if destructive {
-                palette.menu_destructive_hover_bg_rgba
-            } else {
-                palette.menu_hover_bg_rgba
-            };
-            let text_rgb = if !enabled {
-                palette.menu_muted_text_rgb
-            } else if destructive {
-                palette.menu_destructive_text_rgb
-            } else {
-                palette.menu_text_rgb
-            };
+            let highlight = menu_highlight(&theme);
+            let hover_bg = highlight.hover;
+            let text_color = if !enabled { theme.text_disabled } else if destructive { theme.status_error } else { theme.text };
+            let icon_color = if !enabled || destructive { text_color } else { theme.text_secondary };
+            let hover_border = highlight.hover_border;
 
             let row = div()
                 .relative()
@@ -1393,12 +1389,11 @@ impl ListenFreeAlbumMosaic {
                             .right(px(layout::MENU_SEPARATOR_INSET))
                             .top(px(layout::MENU_SEPARATOR_TOP_Y))
                             .h(px(layout::MENU_SEPARATOR_HEIGHT))
-                            .bg(rgba(palette.menu_divider_rgba)),
+                            .bg(theme.elevated_border_color),
                     )
                 })
                 .child(
-                    div()
-                        .id(ElementId::named_usize("mosaic-menu-item", idx))
+                    menu_row_chrome(div().id(ElementId::named_usize("mosaic-menu-item", idx)), &theme)
                         .absolute()
                         .left_0()
                         .right_0()
@@ -1408,13 +1403,11 @@ impl ListenFreeAlbumMosaic {
                             0.0
                         }))
                         .h(px(layout::MENU_ITEM_HEIGHT))
-                        .rounded(px(layout::MENU_ITEM_RADIUS))
-                        .px(px(layout::MENU_ITEM_HORIZONTAL_PADDING))
-                        .flex()
-                        .items_center()
+                        .child(menu_icon_slot(song_action_icon(cmd.as_qml_command()), icon_color))
                         .when(enabled && interactive, |this| {
                             this.cursor_pointer()
-                                .hover(move |s| s.bg(rgba(hover_rgba)))
+                                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                                .active(|s| s.bg(highlight.pressed).border_color(highlight.pressed_border))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let ev =
                                         this.state.trigger_menu_command_bound(cmd, menu_binding);
@@ -1425,12 +1418,13 @@ impl ListenFreeAlbumMosaic {
                         })
                         .child(
                             div()
-                                .w_full()
+                                .flex_1()
+                                .min_w_0()
+                                .ml(px(2.0))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(layout::MENU_ITEM_FONT_SIZE))
-                                .text_color(rgb(text_rgb))
+                                .text_color(text_color)
                                 .child(label),
                         ),
                 );
@@ -1475,7 +1469,7 @@ impl ListenFreeAlbumMosaic {
             // inner scroll viewport still receives its normal scroll action.
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation()))
             .child(
-                div()
+                context_menu_surface(div(), &theme)
                     .id("mosaic-song-context-menu")
                     .when(interactive, |d| d.role(gpui::Role::Menu))
                     .absolute()
@@ -1484,12 +1478,6 @@ impl ListenFreeAlbumMosaic {
                     .top(px(m.y))
                     .w(px(m.width))
                     .h(px(m.height))
-                    .rounded(px(layout::MENU_RADIUS))
-                    .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
-                    .bg(meliora_ui_core::glass::Material::Popover.tint(palette.menu_bg_rgba))
-                    .border_1()
-                    .border_color(rgba(palette.menu_border_rgba))
-                    .shadow_lg()
                     .overflow_hidden()
                     .p(px(layout::MENU_PADDING))
                     .when(interactive, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| {

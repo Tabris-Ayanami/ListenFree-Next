@@ -92,7 +92,7 @@ impl RenderOnce for TrackContextMenu {
             .item(
                 menu_item(
                     "track_play_next",
-                    None::<SharedString>,
+                    Some(meliora_ui_core::components::icons::NEXT_TRACK),
                     tr!("PLAY_NEXT", "Play next"),
                     move |_, _, cx| {
                         play_track_next(cx, &track_for_next);
@@ -142,7 +142,7 @@ impl RenderOnce for TrackContextMenu {
             .item(
                 menu_item(
                     "track_edit_information",
-                    None::<SharedString>,
+                    Some(meliora_ui_core::components::icons::PENCIL),
                     tr!("LF_TRACK_EDITOR_OPEN", "Edit information"),
                     move |_, _, cx| {
                         crate::ui::library::track_editor_host::open_track(cx, &track_for_editor);
@@ -163,7 +163,7 @@ impl RenderOnce for TrackContextMenu {
             )
             .item(menu_item(
                 "track_rescan",
-                None::<SharedString>,
+                Some(meliora_ui_core::components::icons::REFRESH),
                 tr!("RESCAN_TRACK", "Rescan track"),
                 move |_, _, cx| {
                     rescan_track(cx, &track_for_rescan);
@@ -196,7 +196,7 @@ impl RenderOnce for TrackContextMenu {
                 let local = track_for_remove.location.is_absolute()
                     && !meliora_core::media::is_http_path(&track_for_remove.location);
                 menu.item(menu_separator()).item(menu_item(
-                    "track_remove_from_library", None::<SharedString>,
+                    "track_remove_from_library", Some(meliora_ui_core::components::icons::MINUS),
                     remove_label,
                     move |_, _, cx| crate::ui::library::remove_local::confirm(cx, &track_for_remove),
                 ).disabled(!local))

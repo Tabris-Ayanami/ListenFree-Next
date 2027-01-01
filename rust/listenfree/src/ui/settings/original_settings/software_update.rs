@@ -7,9 +7,9 @@ use meliora_core::toasts::{Toast, emit_toast};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -20,7 +20,7 @@ pub(super) enum Status {
     Ready(Package),
     Current(String),
     Failed(Failure),
-    Downloading(u8),
+    Downloading { received: u64, total: u64, bytes_per_second: u64 },
     Installing,
 }
 impl Global for Status {}
@@ -34,7 +34,7 @@ impl Status {
         let (label, enabled) = match self {
             Self::Checking => (L("检查中…", "Checking…"), false),
             Self::Ready(_) => (L("更新并重启", "Update & restart"), true),
-            Self::Downloading(_) => (L("下载中…", "Downloading…"), false),
+            Self::Downloading { .. } => (L("下载中…", "Downloading…"), false),
             Self::Installing => (L("安装中…", "Installing…"), false),
             _ => (L("检查", "Check"), true),
         };
@@ -73,12 +73,23 @@ impl Status {
                     )
                 });
             }
-            Self::Downloading(100) => L("下载完成，正在校验 SHA-256…", "Verifying SHA-256…"),
-            Self::Downloading(n) => {
+            Self::Downloading { received, total, .. } if received == total =>
+                L("下载完成，正在校验 SHA-256…", "Verifying SHA-256…"),
+            Self::Downloading { received, total, bytes_per_second } => {
+                let percent = received.saturating_mul(100) / (*total).max(1);
+                let speed = *bytes_per_second;
+                let rate = if speed >= 1024 * 1024 {
+                    format!("{:.1} MiB/s", speed as f64 / (1024.0 * 1024.0))
+                } else { format!("{:.0} KiB/s", speed as f64 / 1024.0) };
+                let eta = if speed > 0 {
+                    let seconds = total.saturating_sub(*received).div_ceil(speed);
+                    let time = format!("{}:{:02}", seconds / 60, seconds % 60);
+                    if zh { format!(" · 剩余约 {time}") } else { format!(" · ~{time} left") }
+                } else { String::new() };
                 return Some(if zh {
-                    format!("正在下载安装包… {n}%")
+                    format!("正在下载安装包… {percent}% · {rate}{eta}")
                 } else {
-                    format!("Downloading update… {n}%")
+                    format!("Downloading update… {percent}% · {rate}{eta}")
                 });
             }
             Self::Installing => L(
@@ -163,20 +174,28 @@ pub(super) fn activate(zh: bool, cx: &mut App) {
 }
 
 fn download(pkg: Package, zh: bool, cx: &mut App) {
-    cx.set_global(Status::Downloading(0));
-    let progress = Arc::new(AtomicU8::new(0));
+    let total = pkg.size;
+    cx.set_global(Status::Downloading { received: 0, total, bytes_per_second: 0 });
+    let progress = Arc::new(AtomicU64::new(0));
     let job = meliora_core::RUNTIME.spawn(release_check::stage(pkg, progress.clone()));
     cx.spawn(async move |cx| {
         let mut last = 0;
+        let mut last_sample = Instant::now();
+        let mut last_speed = 0;
         while !job.is_finished() {
-            cx.background_executor()
-                .timer(Duration::from_millis(160))
-                .await;
+            cx.background_executor().timer(Duration::from_millis(500)).await;
             let value = progress.load(Ordering::Relaxed);
-            if value != last {
-                last = value;
-                cx.update(|cx| cx.set_global(Status::Downloading(value)));
+            let now = Instant::now();
+            let elapsed = now.duration_since(last_sample).as_secs_f64().max(0.001);
+            let speed = (value.saturating_sub(last) as f64 / elapsed) as u64;
+            if value != last || speed != last_speed {
+                cx.update(|cx| cx.set_global(Status::Downloading {
+                    received: value, total, bytes_per_second: speed,
+                }));
             }
+            last = value;
+            last_speed = speed;
+            last_sample = now;
         }
         let result = job.await.unwrap_or(Err(Failure::Network));
         cx.update(|cx| {

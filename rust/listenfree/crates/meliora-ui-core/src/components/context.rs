@@ -106,14 +106,7 @@ impl RenderOnce for ContextMenu {
         let overlay = if let (Some(pos), Some(menu)) = (position, menu) {
             Some(
                 anchored().position(pos).child(deferred(
-                    menu.occlude()
-                        .border_1()
-                        .shadow_lg()
-                        .rounded(px(theme.radius_md))
-                        .border_color(theme.elevated_border_color)
-                        .bg(crate::glass::Material::Popover.tint_color(theme.elevated_background))
-                        .backdrop_filter(crate::glass::Material::Popover.filters())
-                        .text_color(theme.text)
+                    super::menu::context_menu_surface(menu, theme).occlude()
                         .id("menu")
                         .track_focus(&focus_handle)
                         .role(gpui::Role::Menu)

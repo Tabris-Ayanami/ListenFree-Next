@@ -12,7 +12,7 @@ use meliora_settings::SettingsGlobal;
 use serde::{Serialize,Deserialize};
 use std::{collections::{HashMap,HashSet},fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},time::{Instant,Duration},sync::{Arc,Mutex}};
 use tokio::sync::{mpsc,watch};
-use crate::ui::{components::{icons::{icon,PLAY,PAUSE,CROSS,FOLDER,LISTENFREE_MUSIC},
+use crate::ui::{components::{icons::{icon,PLAY,PAUSE,CROSS,TRASH,FOLDER,LISTENFREE_MUSIC},
     tooltip::build_tooltip,modal::{modal,ModalActive}},library::mixed_catalog,theme::Theme};
 
 const MAX_JOBS:usize=4096;
@@ -845,7 +845,7 @@ fn render_row(record: Record, host: gpui::WeakEntity<DownloadHost>, cx: &App) ->
                         .child(
                             compact_icon_button(
                                 ("download-remove", id),
-                                CROSS,
+                                TRASH,
                                 l(z, "移除", "Remove"),
                                 28.,
                                 15.,

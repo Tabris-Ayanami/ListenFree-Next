@@ -58,7 +58,7 @@ impl RenderOnce for AlbumContextMenu {
             .item(
                 menu_item(
                     "album_play_next",
-                    None::<gpui::SharedString>,
+                    Some(meliora_ui_core::components::icons::NEXT_TRACK),
                     tr!("PLAY_NEXT"),
                     move |_, _, cx| {
                         play_album_next(cx, &album_for_next);
@@ -99,7 +99,7 @@ impl RenderOnce for AlbumContextMenu {
             .item(menu_separator())
             .item(menu_item(
                 "album_rescan",
-                None::<gpui::SharedString>,
+                Some(meliora_ui_core::components::icons::REFRESH),
                 tr!("RESCAN_ALBUM", "Rescan album"),
                 move |_, _, cx| {
                     rescan_album(cx, &album_for_rescan);

@@ -24,6 +24,8 @@ pub(super) struct OriginalStage {
     shown: bool,
     from: f32,
     header_from: f32,
+    header_hovered: bool,
+    header_changed: Instant,
     changed: Instant,
     last_touch: Instant,
     drag: bool,
@@ -47,6 +49,8 @@ impl Default for OriginalStage {
             shown: true,
             from: 1.,
             header_from: 1.,
+            header_hovered: false,
+            header_changed: now,
             changed: now,
             last_touch: now,
             drag: false,
@@ -73,12 +77,15 @@ impl OriginalStage {
             t < 1. && (to - self.from).abs() > 0.001,
         )
     }
+    fn header_shown(&self) -> bool {
+        self.shown || self.header_hovered
+    }
     fn header_alpha(&self, reduced: bool) -> (f32, bool) {
-        let to = if self.shown { 1. } else { 0. };
+        let to = if self.header_shown() { 1. } else { 0. };
         if reduced {
             return (to, false);
         }
-        let t = (self.changed.elapsed().as_secs_f32() * 1000. / 180.).clamp(0., 1.);
+        let t = (self.header_changed.elapsed().as_secs_f32() * 1000. / 180.).clamp(0., 1.);
         (
             self.header_from + (to - self.header_from) * t,
             t < 1. && (to - self.header_from).abs() > 0.001,
@@ -86,10 +93,33 @@ impl OriginalStage {
     }
     fn set_shown(&mut self, shown: bool, ms: u64) {
         if self.shown != shown {
+            let was_header = self.header_shown();
+            let header_from = self.header_alpha(ms == 0).0;
             self.from = self.alpha(ms).0;
-            self.header_from = self.header_alpha(ms == 0).0;
             self.shown = shown;
             self.changed = Instant::now();
+            if was_header != self.header_shown() {
+                self.header_from = header_from;
+                self.header_changed = self.changed;
+            }
+        }
+    }
+    /// The top-right window-control hot zone is independent of the bottom
+    /// transport timer. Keep the window controls visible while the pointer
+    /// remains over them, even if the transport has already auto-hidden.
+    fn set_header_hovered(&mut self, hovered: bool, reduced: bool) -> bool {
+        if self.header_hovered == hovered {
+            return false;
+        }
+        let was_header = self.header_shown();
+        let header_from = self.header_alpha(reduced).0;
+        self.header_hovered = hovered;
+        if was_header != self.header_shown() {
+            self.header_from = header_from;
+            self.header_changed = Instant::now();
+            true
+        } else {
+            false
         }
     }
     pub fn reset(&mut self, _cx: &mut App) {
@@ -97,6 +127,12 @@ impl OriginalStage {
         self.video.reset(_cx);
         *self = Default::default();
     }
+}
+
+fn header_hot_zone(width: f32, x: f32, y: f32) -> bool {
+    // The visible three buttons occupy 86 logical px + 9px right inset.
+    // Include a generous approach region without covering the whole header.
+    x >= (width - 144.).max(0.) && x < width && (0. .. 56.).contains(&y)
 }
 
 fn change_pref(cx: &mut App, change: impl FnOnce(&mut ImmersivePreferences)) {
@@ -919,18 +955,22 @@ impl ImmersiveView {
                     window.scale_factor(),
                 )))
             })
+            .when(header_alpha > 0.001 || self.original_stage.header_shown(), |d| {
+                d.when(self.original_stage.header_shown(), |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px((w - 130.).max(0.)))
+                            .h(px(38.))
+                            .window_control_area(gpui::WindowControlArea::Drag),
+                    )
+                })
+                .child(traffic)
+            })
             .when(alpha > 0.001, |d| {
                 d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(px((w - 130.).max(0.)))
-                        .h(px(38.))
-                        .window_control_area(gpui::WindowControlArea::Drag),
-                )
-                .child(traffic)
-                .child(
                     div()
                         .absolute()
                         .bottom_0()
@@ -979,7 +1019,38 @@ impl ImmersiveView {
             .when(!self.original_stage.shown && alpha > 0.001, |d| {
                 d.child(div().absolute().bottom_0().left_0().w_full().h(px(100.)).occlude())
             })
-            .child(strip);
+            .child(strip)
+            // Observe the pointer in capture phase: the traffic-light cluster
+            // occludes its ancestors, so a regular on_hover on the root would
+            // lose the hot zone precisely when the user reaches a button.
+            .when(cfg!(not(target_os = "macos")), |d| {
+                let weak = cx.entity().downgrade();
+                d.child(canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let moved = weak.clone();
+                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                            if phase != gpui::DispatchPhase::Capture { return; }
+                            let local = event.position - bounds.origin;
+                            let hover = bounds.contains(&event.position)
+                                && header_hot_zone(bounds.size.width.as_f32(), local.x.as_f32(), local.y.as_f32());
+                            let _ = moved.update(cx, |this, cx| {
+                                if !this.active || this.stage_mode != ImmersiveStageMode::Original { return; }
+                                let hover = hover && this.original_stage.popup.is_none();
+                                let reduced = reduced_motion_enabled(cx);
+                                if this.original_stage.set_header_hovered(hover, reduced) { cx.notify(); }
+                            });
+                        });
+                        window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                            if phase != gpui::DispatchPhase::Capture { return; }
+                            let _ = weak.update(cx, |this, cx| {
+                                let reduced = reduced_motion_enabled(cx);
+                                if this.original_stage.set_header_hovered(false, reduced) { cx.notify(); }
+                            });
+                        });
+                    },
+                ).absolute().inset_0())
+            });
         root.when_some(self.original_stage.popup, |d, popup| {
             d.child(self.render_original_popup(popup, &pref, w, h, cx))
         })
@@ -1935,5 +2006,49 @@ impl ImmersiveView {
             )
             .child(panel)
             .into_any_element()
+    }
+}
+
+
+#[cfg(test)]
+mod header_visibility_tests {
+    use super::*;
+
+    #[test]
+    fn top_right_hot_zone_matches_window_controls_at_supported_widths() {
+        for width in [320., 800., 1200., 2560.] {
+            assert!(header_hot_zone(width, width - 10., 22.));
+            assert!(header_hot_zone(width, width - 100., 45.));
+            assert!(!header_hot_zone(width, width - 145., 22.));
+            assert!(!header_hot_zone(width, width - 10., 56.));
+        }
+    }
+
+    #[test]
+    fn header_reveals_without_transport_and_stays_visible_on_auto_hide() {
+        let mut stage = OriginalStage::default();
+        stage.set_shown(false, 0);
+        assert_eq!(stage.header_alpha(true).0, 0.);
+        assert!(stage.set_header_hovered(true, true));
+        assert_eq!(stage.header_alpha(true).0, 1.);
+        assert_eq!(stage.alpha(0).0, 0.);
+        stage.set_shown(true, 0);
+        stage.set_shown(false, 0);
+        assert_eq!(stage.header_alpha(true).0, 1.);
+        assert!(stage.set_header_hovered(false, true));
+        assert_eq!(stage.header_alpha(true).0, 0.);
+    }
+
+    #[test]
+    fn top_pointer_does_not_reset_bottom_and_reversals_keep_header_alpha() {
+        let mut stage = OriginalStage::default();
+        stage.set_shown(false, 220);
+        stage.header_changed = Instant::now() - Duration::from_millis(90);
+        let before = stage.header_alpha(false).0;
+        assert!(stage.set_header_hovered(true, false));
+        let after = stage.header_alpha(false).0;
+        assert!((before - after).abs() < 0.05);
+        assert!(!stage.shown);
+        assert!(!stage.set_header_hovered(true, false));
     }
 }

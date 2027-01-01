@@ -17,9 +17,8 @@ const MAX_INSTALLER: u64 = 256 * 1024 * 1024;
 pub(crate) struct Package {
     pub tag: String,
     id: u64,
-    size: u64,
+    pub(crate) size: u64,
     sha256: String,
-    cli_fallback: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -107,23 +106,22 @@ fn classify(data: &[u8], current: &str) -> Result<Outcome, Failure> {
         id: asset.id,
         size: asset.size,
         sha256,
-        cli_fallback: false,
     }))
 }
 
 pub(crate) async fn check() -> Result<Outcome, Failure> {
-    // Do not export or store account tokens. Only let an existing gh session
-    // handle its own authenticated requests. A missing CLI never blocks updates.
+    // Use the system-aware HTTP client first. gh only helps when a
+    // public API quota is exhausted; never use it to download binaries.
+    let request = transport::metadata(false).await;
     #[cfg(windows)]
-    if let Ok(bytes) = transport::metadata(true).await {
-        let mut result = classify(&bytes, env!("CARGO_PKG_VERSION"))?;
-        if let Outcome::Available(pkg) = &mut result {
-            pkg.cli_fallback = true;
-        }
-        return Ok(result);
-    }
-    let bytes = transport::metadata(false).await?;
-    classify(&bytes, env!("CARGO_PKG_VERSION"))
+    let request = match request {
+        Err(Failure::RateLimited) => match transport::metadata(true).await {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => Err(Failure::RateLimited),
+        },
+        other => other,
+    };
+    classify(&request?, env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]

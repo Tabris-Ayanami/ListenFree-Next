@@ -1355,7 +1355,7 @@ impl MyListsView {
                             .when(caps.can_open, |m| {
                                 m.item(menu_item(
                                     ("my-list-open", tile_key),
-                                    None::<&'static str>,
+                                    Some(meliora_ui_core::components::icons::FOLDER_OPEN),
                                     tr!("MY_LISTS_OPEN_PLAYLIST", "Open playlist"),
                                     move |_, _, cx| {
                                         Self::navigate_to_playlist(&nav_open, pl_id, cx);
@@ -1480,7 +1480,7 @@ impl MyListsView {
                     .p(px(layout::CONTEXT_MENU_PADDING))
                     .item(menu_item(
                         open_key.clone(),
-                        None::<&'static str>,
+                        Some(meliora_ui_core::components::icons::FOLDER_OPEN),
                         match (podcast, zh) {
                             (true,true) => "打开播客", (true,false) => "Open podcast",
                             (false,true) => "立即播放", (false,false) => "Play now",
@@ -1533,7 +1533,7 @@ impl MyListsView {
                 let remove = remove.clone();
                 let rename = rename.clone();
                 menu().min_w(px(layout::CONTEXT_MENU_WIDTH)).p(px(layout::CONTEXT_MENU_PADDING))
-                    .item(menu_item(("saved-catalog-open", id as u64), None::<&'static str>,
+                    .item(menu_item(("saved-catalog-open", id as u64), Some(meliora_ui_core::components::icons::FOLDER_OPEN),
                         if zh { "进入歌单" } else { "Open collection" },
                         move |_,_,cx| crate::ui::search::online_catalog::open_saved_collection(open.clone(), cx)))
                     .item(menu_item(("saved-catalog-refresh", id as u64), Some(LISTENFREE_REPEAT),

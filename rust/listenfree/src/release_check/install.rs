@@ -10,7 +10,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -113,7 +113,7 @@ fn verify(path: &Path, pkg: &Package) -> Result<File, Failure> {
     Ok(file)
 }
 
-pub(crate) async fn stage(pkg: Package, progress: Arc<AtomicU8>) -> Result<Staged, Failure> {
+pub(crate) async fn stage(pkg: Package, progress: Arc<AtomicU64>) -> Result<Staged, Failure> {
     while CLEANING.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -123,7 +123,7 @@ pub(crate) async fn stage(pkg: Package, progress: Arc<AtomicU8>) -> Result<Stage
 
 async fn stage_at(
     pkg: Package,
-    progress: Arc<AtomicU8>,
+    progress: Arc<AtomicU64>,
     main: &Path,
     path: PathBuf,
 ) -> Result<Staged, Failure> {
@@ -195,7 +195,6 @@ mod tests {
         let mut pkg = Package {
             tag: "v1.1.0".into(),
             id: 42,
-            cli_fallback: false,
             size: 3,
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
         };
@@ -221,9 +220,9 @@ mod tests {
             std::env::temp_dir().join(format!("lf-download-{:016x}.tmp", rand::random::<u64>()));
         let f = tokio::fs::File::create_new(&path).await.unwrap();
         let guard = PartialFile(path);
-        let progress = AtomicU8::new(0);
+        let progress = AtomicU64::new(0);
         transport::download(&pkg, f, &progress).await.unwrap();
-        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 100);
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), pkg.size);
         verify(&guard.0, &pkg).unwrap();
     }
 }

@@ -29,9 +29,8 @@ use meliora_ui_core::{
             DISC, DOWNLOAD, FOLDER_SEARCH, HEART, LYRICS, PENCIL, PLAY, PLAYLIST_ADD,
             PLAYLIST_REMOVE, PLUS, USERS,
         },
-        menu::{menu, menu_item, menu_separator},
+        menu::{context_menu_surface, menu, menu_item, menu_separator},
     },
-    glass::Material,
     selection::TrackSelectionState,
     theme::Theme,
 };
@@ -584,7 +583,7 @@ impl RenderOnce for BatchContextMenu {
             .item(
                 menu_item(
                     "batch_play_next",
-                    None::<SharedString>,
+                    Some(meliora_ui_core::components::icons::NEXT_TRACK),
                     play_next_label,
                     move |_, _, cx| {
                         let (queue_items, skipped) = build_queue_items(&items_for_next, cx);
@@ -784,20 +783,8 @@ impl Render for BatchMenuOverlay {
         };
 
         let theme = cx.global::<Theme>();
-        let radius = theme.radius_md;
-        let border_color = theme.elevated_border_color;
-        let bg = Material::Popover.tint_color(theme.elevated_background);
-        let text_color = theme.text;
-
-        let menu_body: AnyElement = div()
+        let menu_body: AnyElement = context_menu_surface(div(), theme)
             .occlude()
-            .border_1()
-            .shadow_lg()
-            .rounded(px(radius))
-            .border_color(border_color)
-            .bg(bg)
-            .backdrop_filter(Material::Popover.filters())
-            .text_color(text_color)
             .id("batch-context-menu")
             .track_focus(&self.focus_handle)
             .role(Role::Menu)

@@ -5,6 +5,7 @@ use gpui::{
     AnyElement, App, AppContext, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Rgba, SharedString, StatefulInteractiveElement, Styled, div, px, rgba,
 };
+use meliora_ui_core::{components::{icons::LYRICS, menu::{menu_highlight, menu_icon_slot, menu_row_chrome}}, theme::Theme};
 use meliora_settings::{SettingsGlobal, interface::InterfaceSettings, save_settings};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,10 +74,6 @@ struct Palette {
     border: Rgba,
     control: Rgba,
     hover: Rgba,
-    action: Rgba,
-    action_hover: Rgba,
-    action_pressed: Rgba,
-    action_border: Rgba,
     segment: Rgba,
     segment_hover: Rgba,
     segment_selected: Rgba,
@@ -94,26 +91,11 @@ impl Palette {
             border: rgba(if dark { 0xffffff56 } else { 0xffffff8f }),
             control: rgba(if dark { 0x37424cb9 } else { 0xf6f6f6c8 }),
             hover: rgba(if dark { 0x495661e0 } else { 0xffffffef }),
-            action: rgba(if dark { 0xffffff24 } else { 0x606a7418 }),
-            action_hover: rgba(if dark { 0xffffff38 } else { 0x606a7429 }),
-            action_pressed: rgba(if dark { 0xffffff50 } else { 0x606a7440 }),
-            action_border: rgba(if dark { 0xffffff24 } else { 0x606a7416 }),
             segment: rgba(if dark { 0x30394226 } else { 0xf1f2f38a }),
             segment_hover: rgba(if dark { 0x35414bff } else { 0xeaebedff }),
             segment_selected: rgba(if dark { 0x53606aff } else { 0xdfe1e3ff }),
         }
     }
-}
-pub(super) fn surface(cx: &App) -> (Rgba, Rgba) {
-    let t = meliora_ui_core::canvas_background::glass_theme(cx);
-    let dark = t.background_primary.red * 0.2126
-        + t.background_primary.green * 0.7152
-        + t.background_primary.blue * 0.0722
-        < 0.5;
-    (
-        rgba(if dark { 0x2d3740f0 } else { 0xfffffff2 }),
-        rgba(if dark { 0xffffff56 } else { 0xffffff8f }),
-    )
 }
 fn section(
     title: &'static str,
@@ -240,17 +222,19 @@ pub(super) fn content(
     let s = model.interface.lyric_display_options();
     let zh = model.interface.language.starts_with("zh") || model.interface.language.is_empty();
     let p = Palette::from_app(cx);
+    let theme = cx.global::<Theme>();
+    let highlight = menu_highlight(theme);
     let label = |cn: &'static str, en: &'static str| if zh { cn } else { en };
     #[cfg(feature = "online_sources")]
     let match_enabled = crate::ui::library::lyric_match_host::match_available(cx);
     #[cfg(not(feature = "online_sources"))]
     let match_enabled = false;
     div().w_full().flex().flex_col().gap(px(8.)).p(px(14.))
-        .child(div().id("lyric-menu-match").w_full().h(px(38.)).rounded(px(10.)).border_1()
-            .border_color(p.action_border).bg(p.action).text_color(p.text)
-            .flex().items_center().justify_center().text_size(px(14.)).font_weight(FontWeight::MEDIUM)
-            .when(match_enabled && interactive,|d|d.cursor_pointer().hover(|d|d.bg(p.action_hover)).active(|d|d.bg(p.action_pressed)).on_click(on_match))
-            .when(!match_enabled,|d|d.opacity(0.42).tooltip(crate::ui::components::tooltip::build_tooltip(
+        .child(menu_row_chrome(div().id("lyric-menu-match"), theme).w_full().h(px(38.))
+            .text_color(if match_enabled {theme.text} else {theme.text_disabled})
+            .child(menu_icon_slot(LYRICS, if match_enabled {theme.text_secondary} else {theme.text_disabled}))
+            .when(match_enabled && interactive,|d|d.cursor_pointer().hover(|d|d.bg(highlight.hover).border_color(highlight.hover_border)).active(|d|d.bg(highlight.pressed).border_color(highlight.pressed_border)).on_click(on_match))
+            .when(!match_enabled,|d|d.tooltip(crate::ui::components::tooltip::build_tooltip(
                 SharedString::from(label("匹配歌词需先在设置 → 音源中启用对应音源；本地文件支持可写 FLAC／MP3",
                 "Matching lyrics requires an active source in Settings -> Sources; local files must be writable FLAC or MP3.")))))
             .child(label("歌词匹配", "Match lyrics")))

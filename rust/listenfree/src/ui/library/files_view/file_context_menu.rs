@@ -94,7 +94,7 @@ impl RenderOnce for FileContextMenu {
                 .item(
                     menu_item(
                         "file_play_next",
-                        None::<&'static str>,
+                        Some(meliora_ui_core::components::icons::NEXT_TRACK),
                         tr!("PLAY_NEXT"),
                         file_menu_action(path.clone(), play_next),
                     )
@@ -103,7 +103,7 @@ impl RenderOnce for FileContextMenu {
                 .item(
                     menu_item(
                         "file_queue",
-                        None::<&'static str>,
+                        Some(meliora_ui_core::components::icons::PLUS),
                         tr!("ADD_TO_QUEUE"),
                         file_menu_action(path.clone(), queue_item),
                     )
@@ -124,7 +124,7 @@ impl RenderOnce for FileContextMenu {
                 ))
                 .item(menu_item(
                     "folder_queue",
-                    None::<&'static str>,
+                    Some(meliora_ui_core::components::icons::PLUS),
                     tr!("ADD_FOLDER_TO_QUEUE", "Add folder to queue"),
                     folder_menu_action(
                         path.clone(),
@@ -143,7 +143,7 @@ impl RenderOnce for FileContextMenu {
             })
             .item(menu_item(
                 "file_reveal",
-                None::<&'static str>,
+                Some(meliora_ui_core::components::icons::FOLDER_SEARCH),
                 reveal_label,
                 move |_, _, cx| reveal_path_for_file_manager(&path, cx),
             ))

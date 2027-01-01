@@ -20,8 +20,9 @@
 //! - **Privacy & logs**: target metadata stores only structured `provider`, `track_id`,
 //!   `row_index`, `generation`, and boolean local/radio flags — never raw file paths,
 //!   media URLs, credentials, or user data. No track data is logged.
-//! - **Material / Glass**: shared optical backdrop filter, exact QML
-//!   palette RGB and original border and shadow geometry; crisp foreground.
+//! - **Material / Glass**: original fixed popup/scroll geometry, with the
+//!   song table's shared menu row chrome, semantic action icons and optical
+//!   Popover surface (user-approved context-menu visual unification).
 //! - **Global font inheritance**: no hardcoded font family is applied so every row
 //!   inherits the active application font (#98).
 //! - **Accessibility roles**: uses verified GPUI roles (`Role::Menu` on the popup
@@ -48,11 +49,13 @@ mod tests;
 use std::{rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
-    App, BoxShadow, Context, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement,
+    App, Context, ElementId, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
-    prelude::FluentBuilder, px, rgb, rgba,
+    prelude::FluentBuilder, px, rgba,
 };
+
+use meliora_ui_core::{components::menu::{context_menu_surface, menu_highlight, menu_icon_slot, menu_row_chrome, song_action_icon}, theme::Theme};
 
 use crate::ui::{
     components::{context::CloseContextMenu, modal::{CloseModal, ModalActive}, tooltip::build_tooltip},
@@ -304,15 +307,20 @@ impl ListenFreeSongContextMenu {
     fn render_popup_card(
         &self,
         menu_layout: &SongContextMenuLayout,
-        palette: SongContextPalette,
+        _palette: SongContextPalette,
         opacity: f32,
         is_open: bool,
+        keyboard_input: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let theme = cx.global::<Theme>().clone();
         let active_target = self.model.active_target().cloned();
         let open_token = self.model.open_token();
-        let highlighted = self.model.highlighted_index();
-        let hovered = self.model.hovered_index();
+        let visual_index = if keyboard_input {
+            self.model.highlighted_index()
+        } else {
+            self.model.hovered_index()
+        };
 
         let mut column = div().w_full().flex().flex_col();
 
@@ -321,25 +329,24 @@ impl ListenFreeSongContextMenu {
             let command = item.command;
             let enabled = item.enabled && is_open;
             let destructive = item.destructive;
-            let active_visual = is_open && (hovered == Some(idx) || highlighted == Some(idx));
-            let text_rgb = palette.item_text_rgb(item.enabled, destructive);
-            let bg_rgba = palette.item_bg_rgba(item.enabled, destructive, active_visual);
+            let active_visual = is_open && visual_index == Some(idx);
+            let text_color = if !item.enabled { theme.text_disabled } else if destructive { theme.status_error } else { theme.text };
+            let icon_color = if !item.enabled || destructive { text_color } else { theme.text_secondary };
+            let highlight = menu_highlight(&theme);
+            let hover_bg = highlight.hover;
             let disabled_reason = item.disabled_reason.clone();
             let target_for_click = active_target.clone();
 
-            let mut row = div()
-                .id(ElementId::named_usize("lf-song-ctx-item", idx))
+            let mut row = menu_row_chrome(div().id(ElementId::named_usize("lf-song-ctx-item", idx)), &theme)
                 .role(Role::Button)
                 .flex_shrink_0()
                 .w_full()
                 .h(px(layout::ROW_HEIGHT))
-                .px(px(layout::ITEM_TEXT_MARGIN_X))
-                .rounded(px(layout::ITEM_RADIUS))
-                .bg(rgba(bg_rgba))
-                .flex()
-                .items_center()
+                .when(active_visual && item.enabled, |d| d.bg(hover_bg).border_color(highlight.hover_border))
+                .child(menu_icon_slot(song_action_icon(command.command_str()), icon_color))
                 .when(enabled, |d| {
                     d.cursor_pointer()
+                        .active(|d| d.bg(highlight.pressed).border_color(highlight.pressed_border))
                         .on_hover(cx.listener(move |this, yes: &bool, _, cx| {
                             if *yes {
                                 this.model.set_hovered(Some(idx));
@@ -369,12 +376,13 @@ impl ListenFreeSongContextMenu {
                 })
                 .child(
                     div()
-                        .w_full()
+                        .flex_1()
+                        .min_w_0()
+                        .ml(px(2.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(layout::FONT_PIXEL_SIZE))
-                        .text_color(rgb(text_rgb))
+                        .text_color(text_color)
                         .child(item.label),
                 );
 
@@ -403,7 +411,7 @@ impl ListenFreeSongContextMenu {
                                 .right(px(layout::SEPARATOR_INSET_X))
                                 .top(px(layout::SEPARATOR_OFFSET_Y))
                                 .h(px(layout::SEPARATOR_THICKNESS))
-                                .bg(rgba(palette.divider_rgba)),
+                                .bg(theme.elevated_border_color),
                         ),
                 );
             }
@@ -423,7 +431,7 @@ impl ListenFreeSongContextMenu {
                 .child(column),
         );
 
-        div()
+        context_menu_surface(div(), &theme)
             .id("lf-song-ctx-popup")
             .role(Role::Menu)
             .absolute()
@@ -432,19 +440,6 @@ impl ListenFreeSongContextMenu {
             .w(px(menu_layout.popup.width))
             .h(px(menu_layout.popup.height))
             .opacity(opacity.clamp(0.0, 1.0))
-            .rounded(px(layout::POPUP_RADIUS))
-            // Sample the already-painted scene before drawing crisp menu foreground.
-            .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
-            .bg(meliora_ui_core::glass::Material::Popover.tint(palette.surface_fallback_rgba))
-            .border_1()
-            .border_color(rgba(palette.edge_rgba))
-            .shadow(vec![BoxShadow {
-                color: Hsla::new(0.0, 0.0, 0.0, palette.shadow_opacity),
-                offset: point(px(0.0), px(palette.shadow_offset_y)),
-                blur_radius: px(palette.shadow_blur_radius),
-                spread_radius: px(0.0),
-                inset: false,
-            }])
             .overflow_hidden()
             .when(is_open, |card| {
                 card.occlude()
@@ -509,7 +504,7 @@ impl Render for ListenFreeSongContextMenu {
         let snap = self.model.snapshot();
         let palette = SongContextPalette::resolve(snap.theme.dark_mode);
         let menu_layout = self.model.compute_layout(Self::fallback_viewport(window));
-        let card = self.render_popup_card(&menu_layout, palette, opacity, is_open, cx);
+        let card = self.render_popup_card(&menu_layout, palette, opacity, is_open, window.last_input_was_keyboard(), cx);
 
         if is_open {
             // Modal transparent scrim (`dim: false`, `ContextMenu.qml:86-90`) consumes

@@ -1730,7 +1730,7 @@ impl Render for ClassicLyricsView {
                     active.mark(window.window_handle().window_id());
                 }
             }
-            let (bg,border)=lyric_context::surface(cx);
+            let theme=cx.global::<meliora_ui_core::theme::Theme>().clone();
             let content=if open {
                 let weak=cx.entity().downgrade();
                 lyric_context::content(cx,true,move |_,window,cx|{
@@ -1749,13 +1749,10 @@ impl Render for ClassicLyricsView {
                     }
                 })
             } else {lyric_context::content(cx,false,|_,_,_|{})};
-            let card=div().id("classic-lyric-context-menu").absolute()
+            let card=meliora_ui_core::components::menu::context_menu_surface(div(),&theme).id("classic-lyric-context-menu").absolute()
                 .left(px(host_x+x)).top(px(host_y+y))
-                .w(px(width*scale)).h(px(height*scale)).rounded(px(18.*scale))
-                .opacity(alpha).border_1().border_color(border)
-                .backdrop_filter(meliora_ui_core::glass::Material::Popover.filters())
-                .bg(meliora_ui_core::glass::Material::Popover.tint_color(bg))
-                .shadow_lg().overflow_hidden()
+                .w(px(width*scale)).h(px(height*scale)).rounded(px(theme.radius_md*scale))
+                .opacity(alpha).overflow_hidden()
                 .when(open, |card|card
                     .occlude().track_focus(&self.lyric_menu_focus).role(gpui::Role::Menu)
                     .key_context("ListenFreeLyricContextMenu")

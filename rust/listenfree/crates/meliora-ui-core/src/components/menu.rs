@@ -15,12 +15,93 @@ fn icon_container() -> Div {
     div()
         .w(px(18.0))
         .h(px(18.0))
+        .flex_shrink_0()
         .mr(px(7.0))
         .pt(px(0.5))
         .my_auto()
         .flex()
         .items_center()
         .justify_center()
+}
+
+/// Shared left gutter, icon size and foreground treatment for right-click menus
+/// with their own keyboard/animation controllers.
+pub fn menu_icon_slot(path: &'static str, color: Rgba) -> Div {
+    icon_container().child(icon(path).size(ICON_MD).text_color(color))
+}
+
+pub fn song_action_icon(command: &str) -> &'static str {
+    use crate::components::icons::*;
+    match command {
+        "play_now" => PLAY,
+        "play_next" => NEXT_TRACK,
+        "favorite" => HEART,
+        "add_to_queue" => PLUS,
+        "add_to_playlist" => PLAYLIST_ADD,
+        "download" => DOWNLOAD,
+        "edit_tags" => PENCIL,
+        "show_in_explorer" => FOLDER_SEARCH,
+        "remove_from_library" => MINUS,
+        "remove_from_playlist" | "remove_queue" => PLAYLIST_REMOVE,
+        "delete_from_disk" => TRASH,
+        _ => MENU,
+    }
+}
+
+/// Neutral, opaque hover feedback is independent of artwork-derived accents.
+#[derive(Clone, Copy)]
+pub struct MenuHighlight {
+    pub hover: Rgba,
+    pub pressed: Rgba,
+    pub hover_border: Rgba,
+    pub pressed_border: Rgba,
+}
+
+pub fn menu_highlight(theme: &Theme) -> MenuHighlight {
+    // The normal foreground is light in the night theme and dark in the day
+    // theme, including when the primary background samples album artwork.
+    let text = theme.text;
+    let dark = 0.2126 * text.red + 0.7152 * text.green + 0.0722 * text.blue > 0.5;
+    if dark {
+        MenuHighlight {
+            hover: rgb(0x3d3d3d),
+            pressed: rgb(0x4c4c4c),
+            hover_border: rgb(0x484848),
+            pressed_border: rgb(0x585858),
+        }
+    } else {
+        MenuHighlight {
+            hover: rgb(0xe0e0e0),
+            pressed: rgb(0xcfcfcf),
+            hover_border: rgb(0xd6d6d6),
+            pressed_border: rgb(0xc5c5c5),
+        }
+    }
+}
+
+/// Apply the song table's row chrome without installing a click handler.
+/// Custom menu state machines retain their own keyboard and pointer dispatch.
+pub fn menu_row_chrome(row: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
+    row.rounded(px(theme.radius_sm))
+        .flex()
+        .items_center()
+        .px(px(6.0))
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .border_1()
+        .bg(theme.menu_item)
+}
+
+/// Same single GPU glass surface as the standard song table context popup.
+pub fn context_menu_surface(surface: Div, theme: &Theme) -> Div {
+    surface
+        .border_1()
+        .shadow_lg()
+        .rounded(px(theme.radius_md))
+        .border_color(theme.elevated_border_color)
+        .bg(crate::glass::Material::Popover.tint_color(theme.elevated_background))
+        .backdrop_filter(crate::glass::Material::Popover.filters())
+        .text_color(theme.text)
 }
 
 /// 所有菜单项变体共用的基础。
@@ -75,20 +156,11 @@ impl BaseMenuItem {
         } else {
             self.text_color
         };
-        let base = div()
-            .id(self.id)
-            .rounded(px(theme.radius_sm))
-            .flex()
-            .items_center()
-            .px(px(6.0))
+        let base = menu_row_chrome(div().id(self.id), theme)
             .pt(px(5.0))
             .pb(px(5.0))
             .line_height(rems(1.25))
             .min_w_full()
-            .bg(theme.menu_item)
-            .border_1()
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
             .child(icon_slot)
             .child(
                 div()
@@ -116,15 +188,10 @@ impl BaseMenuItem {
         if self.disabled || self.non_interactive {
             base.cursor_default()
         } else {
+            let highlight = menu_highlight(theme);
             base.on_click(self.on_click)
-                .hover(|this| {
-                    this.bg(theme.menu_item_hover)
-                        .border_color(theme.menu_item_border_hover)
-                })
-                .active(|this| {
-                    this.bg(theme.menu_item_active)
-                        .border_color(theme.menu_item_border_active)
-                })
+                .hover(|this| this.bg(highlight.hover).border_color(highlight.hover_border))
+                .active(|this| this.bg(highlight.pressed).border_color(highlight.pressed_border))
         }
     }
 }
@@ -324,5 +391,43 @@ pub fn menu() -> Menu {
     Menu {
         items: vec![],
         div: div(),
+    }
+}
+
+#[cfg(test)]
+mod context_icon_tests {
+    use super::{menu_highlight, song_action_icon};
+    use crate::theme::Theme;
+    use gpui::rgb;
+    use crate::components::icons::*;
+
+    #[test]
+    fn menu_highlight_is_opaque_neutral_and_theme_aware() {
+        let day = menu_highlight(&Theme::light());
+        let night = menu_highlight(&Theme::default());
+        assert_eq!(day.hover, rgb(0xe0e0e0));
+        assert_eq!(day.pressed, rgb(0xcfcfcf));
+        assert_eq!(night.hover, rgb(0x3d3d3d));
+        assert_eq!(night.pressed, rgb(0x4c4c4c));
+        for color in [day.hover, day.pressed, night.hover, night.pressed] {
+            assert_eq!(color.alpha, 1.);
+            assert_eq!(color.red, color.green);
+            assert_eq!(color.green, color.blue);
+        }
+    }
+
+    #[test]
+    fn shared_song_actions_have_semantic_icons() {
+        for (command, path) in [
+            ("play_now", PLAY), ("play_next", NEXT_TRACK), ("favorite", HEART),
+            ("add_to_queue", PLUS), ("add_to_playlist", PLAYLIST_ADD),
+            ("download", DOWNLOAD), ("edit_tags", PENCIL),
+            ("show_in_explorer", FOLDER_SEARCH), ("remove_from_library", MINUS),
+            ("remove_from_playlist", PLAYLIST_REMOVE), ("remove_queue", PLAYLIST_REMOVE),
+            ("delete_from_disk", TRASH),
+        ] {
+            assert_eq!(song_action_icon(command), path);
+            assert_ne!(path, MENU);
+        }
     }
 }

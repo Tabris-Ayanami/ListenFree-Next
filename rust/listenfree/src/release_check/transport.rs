@@ -48,13 +48,11 @@ fn status(response: &Response) -> Result<(), Failure> {
     }
 }
 
-async fn open(via_cli: bool, id: Option<u64>) -> Result<Body, Failure> {
+async fn open_metadata(via_cli: bool) -> Result<Body, Failure> {
     #[cfg(not(windows))]
     let _ = via_cli;
-    let (path, accept) = match id {
-        Some(id) => (format!("{API}/assets/{id}"), "application/octet-stream"),
-        None => (format!("{API}/latest"), "application/vnd.github+json"),
-    };
+    let path = format!("{API}/latest");
+    let accept = "application/vnd.github+json";
     #[cfg(windows)]
     if via_cli {
         use std::{path::PathBuf, process::Stdio};
@@ -89,32 +87,78 @@ async fn open(via_cli: bool, id: Option<u64>) -> Result<Body, Failure> {
             buffer: vec![0; 64 * 1024],
         });
     }
-    let client = Client::builder()
+    let response = http_client()?
+        .get(format!("https://api.github.com/{path}"))
+        .header("Accept", accept)
+        .send().await.map_err(|_| Failure::Network)?;
+    status(&response)?;
+    Ok(Body::Http(response))
+}
+
+fn http_client() -> Result<Client, Failure> {
+    // Preserve default Windows Internet Settings and environment proxy discovery.
+    // TUN / system VPN routing remains OS-owned.
+    Client::builder()
         .user_agent(concat!("ListenFree-Next/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_secs(10))
         .read_timeout(READ_TIMEOUT)
         .redirect_policy(Policy::none())
         .https_only(true)
         .no_gzip()
         .build()
-        .map_err(|_| Failure::Network)?;
-    let req = client
-        .get(format!("https://api.github.com/{path}"))
-        .header("Accept", accept);
-    let mut response = req.send().await.map_err(|_| Failure::Network)?;
-    if id.is_some() && response.status().as_u16() == 302 {
-        let url = response
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| Url::parse(s).ok())
-            .filter(release_host)
-            .ok_or(Failure::Integrity)?;
-        // Fresh request without Authorization. Never persist or log a signed URL.
-        response = client.get(url).send().await.map_err(|_| Failure::Network)?;
+        .map_err(|_| Failure::Network)
+}
+
+#[cfg(any(windows, test))]
+fn installer_url(tag: &str) -> Result<Url, Failure> {
+    let v = tag.strip_prefix('v').ok_or(Failure::Integrity)?;
+    let version = semver::Version::parse(v).map_err(|_| Failure::Integrity)?;
+    if !version.pre.is_empty() || !version.build.is_empty() || version.to_string() != v {
+        return Err(Failure::Integrity);
     }
-    status(&response)?;
-    Ok(Body::Http(response))
+    Url::parse(&format!(
+        "https://github.com/Tabris-Ayanami/ListenFree-Next/releases/download/{tag}/ListenFree-Next-{tag}-windows-x64-setup.exe"
+    )).map_err(|_| Failure::Integrity)
+}
+
+#[cfg(any(windows, test))]
+fn valid_content_range(value: &str, offset: u64, size: u64) -> bool {
+    size > offset && value == format!("bytes {offset}-{}/{size}", size - 1)
+}
+
+#[cfg(any(windows, test))]
+async fn open_installer(client: &Client, pkg: &super::Package, offset: u64, mut url: Url) -> Result<Response, Failure> {
+    // Renew the signed CDN URL on retry, never persist/log it or trust notes.
+    for _ in 0..4 {
+        let mut request = client.get(url.clone()).header("Accept-Encoding", "identity");
+        if offset > 0 {
+            request = request.header("Range", format!("bytes={offset}-"));
+        }
+        let response = request.send().await.map_err(|_| Failure::Network)?;
+        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            url = response.headers().get("location")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| Url::parse(s).ok())
+                .filter(release_host).ok_or(Failure::Integrity)?;
+            continue;
+        }
+        if response.status().as_u16() == 206 {
+            let range = response.headers().get("content-range")
+                .and_then(|v| v.to_str().ok()).ok_or(Failure::Integrity)?;
+            if offset == 0 || !valid_content_range(range, offset, pkg.size) {
+                return Err(Failure::Integrity);
+            }
+        } else {
+            status(&response)?;
+        }
+        let expected = if response.status().as_u16() == 206 { pkg.size - offset } else { pkg.size };
+        if response.content_length().is_some_and(|n| n != expected) ||
+           response.headers().get("content-encoding").is_some_and(|v| v != "identity") {
+            return Err(Failure::Integrity);
+        }
+        return Ok(response);
+    }
+    Err(Failure::Integrity)
 }
 
 #[cfg(windows)]
@@ -170,7 +214,7 @@ async fn transfer(
 pub(super) async fn metadata(via_cli: bool) -> Result<Vec<u8>, Failure> {
     tokio::time::timeout(CHECK_TIMEOUT, async {
         let mut data = Vec::new();
-        let body = open(via_cli, None).await?;
+        let body = open_metadata(via_cli).await?;
         transfer(body, &mut data, MAX_METADATA as u64, |_| {}).await?;
         Ok(data)
     })
@@ -178,55 +222,132 @@ pub(super) async fn metadata(via_cli: bool) -> Result<Vec<u8>, Failure> {
     .map_err(|_| Failure::Network)?
 }
 
-// A desktop-launched gh may lack HTTPS_PROXY even when Windows has a proxy.
-// Use the system-aware client for the public asset regardless of how the
-// metadata was fetched. Only retry before writing any bytes, for the same ID.
-#[cfg(windows)]
-async fn open_installer(pkg: &super::Package) -> Result<Body, Failure> {
-    let id = Some(pkg.id);
-    let result = tokio::time::timeout(CHECK_TIMEOUT, open(false, id))
-        .await
-        .unwrap_or(Err(Failure::Network));
-    match result {
-        Err(
-            Failure::Network | Failure::RateLimited | Failure::MissingPackage | Failure::Http(_),
-        ) if pkg.cli_fallback => open(true, id).await,
-        other => other,
-    }
-}
-
+// Resume a transiently interrupted stream in the same staging transaction.
+// Discard the temporary file if all retries fail. Final full SHA-256 validation
+// in install::verify is still mandatory before execution.
 #[cfg(windows)]
 pub(super) async fn download(
     pkg: &super::Package,
     file: tokio::fs::File,
-    progress: &std::sync::atomic::AtomicU8,
+    progress: &std::sync::atomic::AtomicU64,
 ) -> Result<(), Failure> {
-    tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
-        let body = open_installer(pkg).await?;
-        let mut out = tokio::io::BufWriter::with_capacity(128 * 1024, file);
-        let size = transfer(body, &mut out, pkg.size, |n| {
-            progress.store(
-                (n * 100 / pkg.size) as u8,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        })
-        .await?;
-        if size != pkg.size {
-            return Err(Failure::Integrity);
+    tokio::time::timeout(DOWNLOAD_TIMEOUT, download_from(
+        &http_client()?, pkg, file, progress, installer_url(&pkg.tag)?
+    )).await.map_err(|_| Failure::Network)?
+}
+
+#[cfg(any(windows, test))]
+async fn download_from(
+    client: &Client,
+    pkg: &super::Package,
+    file: tokio::fs::File,
+    progress: &std::sync::atomic::AtomicU64,
+    initial_url: Url,
+) -> Result<(), Failure> {
+    use std::{io::SeekFrom, sync::atomic::Ordering};
+    use tokio::io::AsyncSeekExt;
+    let mut out = tokio::io::BufWriter::with_capacity(128 * 1024, file);
+    let mut offset = 0;
+    for attempt in 0..6 {
+        let result = async {
+            let response = open_installer(client, pkg, offset, initial_url.clone()).await?;
+            // A range-unaware server can answer 200. Never append a full
+            // response to an existing prefix.
+            if offset > 0 && response.status().as_u16() == 200 {
+                out.seek(SeekFrom::Start(0)).await.map_err(|_| Failure::Storage)?;
+                out.get_mut().set_len(0).await.map_err(|_| Failure::Storage)?;
+                offset = 0;
+                progress.store(0, Ordering::Relaxed);
+            }
+            let base = offset;
+            let size = transfer(Body::Http(response), &mut out, pkg.size - base, |n| {
+                offset = base + n;
+                progress.store(offset, Ordering::Relaxed);
+            }).await?;
+            if base + size != pkg.size { return Err(Failure::Network); }
+            Ok(())
+        }.await;
+        match result {
+            Ok(()) => return out.into_inner().into_std().await.sync_all()
+                .map_err(|_| Failure::Storage),
+            Err(Failure::Network | Failure::RateLimited | Failure::Http(500..=599))
+                if attempt < 5 && offset < pkg.size => {
+                out.flush().await.map_err(|_| Failure::Storage)?;
+                if out.get_ref().metadata().await.map_err(|_| Failure::Storage)?.len() != offset {
+                    return Err(Failure::Storage);
+                }
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+            }
+            Err(error) => return Err(error),
         }
-        out.into_inner()
-            .into_std()
-            .await
-            .sync_all()
-            .map_err(|_| Failure::Storage)
-    })
-    .await
-    .map_err(|_| Failure::Network)?
+    }
+    Err(Failure::Network)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installer_url_and_content_range_are_exact() {
+        assert_eq!(installer_url("v1.3.0").unwrap().as_str(),
+            "https://github.com/Tabris-Ayanami/ListenFree-Next/releases/download/v1.3.0/ListenFree-Next-v1.3.0-windows-x64-setup.exe");
+        for bad in ["v1.3.0/evil", "v1.3.0?x=1", "v1.3.0+other", "v1.3.0-alpha", "1.3.0"] {
+            assert!(installer_url(bad).is_err());
+        }
+        assert!(valid_content_range("bytes 3-9/10", 3, 10));
+        for bad in ["bytes 0-9/10", "bytes 3-8/10", "bytes 3-9/11", "bytes 3-9/*"] {
+            assert!(!valid_content_range(bad, 3, 10));
+        }
+        assert!(!valid_content_range("bytes 10-9/10", 10, 10));
+    }
+    #[tokio::test]
+    async fn interrupted_response_resumes_exact_suffix() {
+        use std::{io::{BufRead, BufReader, Write}, net::TcpListener, sync::atomic::AtomicU64};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() { break; }
+                    headers.push_str(&line.to_ascii_lowercase());
+                }
+                drop(reader);
+                if i == 0 {
+                    assert!(!headers.contains("range:"));
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcde").unwrap();
+                } else {
+                    assert!(headers.contains("range: bytes=5-"));
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfghij").unwrap();
+                }
+                socket.flush().unwrap();
+                // Give the client time to deliver the first partial chunk.
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let file_path = std::env::temp_dir().join(format!("lf-update-range-{:016x}", rand::random::<u64>()));
+        let file = tokio::fs::File::create_new(&file_path).await.unwrap();
+        let pkg = super::super::Package {
+            tag: "v1.3.0".into(), id: 1, size: 10, sha256: String::new(),
+        };
+        // Loopback only: production uses the HTTPS-only system-aware client.
+        let client = Client::builder().no_proxy().redirect_policy(Policy::none()).build().unwrap();
+        let progress = AtomicU64::new(0);
+        let result = tokio::time::timeout(Duration::from_secs(10),
+            download_from(&client, &pkg, file, &progress, Url::parse(&format!("http://{addr}/test")).unwrap())).await;
+        let data = std::fs::read(&file_path).unwrap();
+        let _ = std::fs::remove_file(&file_path);
+        result.unwrap().unwrap();
+        server.join().unwrap();
+        assert_eq!(data, b"abcdefghij");
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 10);
+    }
+
     #[test]
     fn restrict_signed_download_to_https_github_asset_hosts() {
         let allowed = "https://release-assets.githubusercontent.com/a?sig=stub";
