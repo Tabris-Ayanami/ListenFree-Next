@@ -365,6 +365,7 @@ pub struct Controls {
     collapsed: Entity<bool>,
     surface_motion: MotionValue,
     disc_motion: disc_motion::DiscMotion,
+    detail_handoff_angle: Option<f32>,
     cover_motion: MotionValue,
     island_content_motion: MotionValue,
     glass_light: glass_light::GlassLight,
@@ -480,6 +481,11 @@ impl Controls {
             observe_notify(cx, &info_section);
             observe_notify(cx, &playback_info.playback_state);
             observe_notify(cx, &playback_info.stop_after_current);
+            cx.observe(&playback_info.current_track, |this: &mut Self, _, cx| {
+                this.detail_handoff_angle = None;
+                this.disc_motion.reset();
+                cx.notify();
+            }).detach();
 
             Self {
                 info_section,
@@ -490,6 +496,7 @@ impl Controls {
                 collapsed,
                 surface_motion: MotionValue::new(false),
                 disc_motion: disc_motion::DiscMotion::default(),
+                detail_handoff_angle: None,
                 cover_motion: MotionValue::new(false),
                 island_content_motion: MotionValue::new(false),
                 glass_light: glass_light::GlassLight::new(),
@@ -539,6 +546,16 @@ impl Controls {
         } else {
             self.dock_height(cx)
         }
+    }
+
+    pub(super) fn cover_angle(&self) -> f32 {
+        self.detail_handoff_angle.unwrap_or_else(|| self.disc_motion.angle())
+    }
+
+    pub(super) fn accept_detail_angle(&mut self, angle: f32, cx: &mut Context<Self>) {
+        self.detail_handoff_angle = Some(angle);
+        self.disc_motion.set_angle(angle);
+        cx.notify();
     }
 
     pub(super) fn set_detail_transition(&mut self, value: bool, cx: &mut Context<Self>) {
@@ -650,8 +667,8 @@ impl Controls {
     pub(super) fn artwork_snapshot(&self,cx:&App)->meliora_ui_core::components::managed_image::CurrentArtwork {
         self.info_section.read(cx).artwork_snapshot()
     }
-    pub(super) fn morph_cover(&self, frame:MorphFrame,right_fade:f32,cx:&App)->AnyElement {
-        self.info_section.read(cx).render_morph_cover(frame.w,frame.h,frame.radius,right_fade,cx)
+    pub(super) fn morph_cover(&self, frame:MorphFrame,right_fade:f32,live_frame:Option<std::sync::Arc<gpui::RenderImage>>,angle:Option<f32>,cx:&App)->AnyElement {
+        self.info_section.read(cx).render_morph_cover(frame.w,frame.h,frame.radius,right_fade,live_frame,angle,cx)
     }
 
     fn render_collapsed_pill(
@@ -884,7 +901,22 @@ impl Render for Controls {
         }
         let playing=*self.playback_info.playback_state.read(cx)==PlaybackState::Playing;
         let disc_enabled=target_collapsed && !reduced && !self.detail_in_transition;
+        if reduced {
+            self.detail_handoff_angle = None;
+        }
+        // The detail closes at its last painted angle. A collapsed island
+        // resumes from that phase; an expanded one freezes it until this track
+        // changes or the user collapses the cover.
+        if disc_enabled {
+            if let Some(angle) = self.detail_handoff_angle.take() {
+                self.disc_motion.set_angle(angle);
+            }
+        }
         let disc=self.disc_motion.sample(now,disc_enabled,playing);
+        let held_disc = (!self.detail_in_transition && !reduced)
+            .then_some(self.detail_handoff_angle)
+            .flatten()
+            .map(|angle| (angle, false));
         let bright = crate::ui::util::bright_motion_style(cx);
         let (island_ms, content_ms, shape_curve) = if bright {
             (240, 130, Curve::Island)
@@ -900,7 +932,7 @@ impl Render for Controls {
             window.request_animation_frame();
             let pill = island_frame(geom, shape_t, cover_t);
             let fade = (1.0-content_t).min((1.0 - shape_t * 3.5).clamp(0.0, 1.0));
-            return self.render_collapsed_pill(pill, Some((geom,fade)), target_collapsed, (target_collapsed && cover_t>0.98).then(||disc.unwrap_or((0.0,false))), cx);
+            return self.render_collapsed_pill(pill, Some((geom,fade)), target_collapsed, (target_collapsed && cover_t>0.98).then(||disc.unwrap_or((0.0,false))).or(held_disc), cx);
         }
         if target_collapsed {
             return self.render_collapsed_pill(compute_collapsed_geometry(), None, true, Some(disc.unwrap_or((0.0,false))), cx);
@@ -912,7 +944,7 @@ impl Render for Controls {
             geom.cover.width,
             geom.cover_corner_radius,
             true,
-            None,
+            held_disc,
             cx,
         );
         let track_info = self

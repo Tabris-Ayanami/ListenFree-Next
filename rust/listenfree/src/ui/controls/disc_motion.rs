@@ -17,6 +17,15 @@ impl DiscMotion {
         *self = Self::default();
     }
 
+    pub(crate) fn angle(&self) -> f32 {
+        (self.phase * std::f64::consts::TAU) as f32
+    }
+
+    pub(crate) fn set_angle(&mut self, angle: f32) {
+        self.phase = (angle as f64 / std::f64::consts::TAU).rem_euclid(1.0);
+        self.last_playing = None;
+    }
+
     /// Advances from the rendered monotonic clock. When the OS stops delivering
     /// frames (hidden/minimized window), re-enter without simulating missed work.
     pub(crate) fn sample(
@@ -62,6 +71,19 @@ mod tests {
         assert!((frozen.0 - std::f32::consts::TAU / 60.0).abs() < 0.0001);
         assert_eq!(motion.sample(pause + REVOLUTION, true, false), Some(frozen));
         assert_eq!(motion.sample(pause + REVOLUTION, true, true), Some((frozen.0,true)));
+    }
+
+    #[test]
+    fn shared_element_handoff_keeps_phase_then_resumes() {
+        let now = Instant::now();
+        let mut detail = DiscMotion::default();
+        detail.sample(now, true, true);
+        let angle = detail.sample(now + Duration::from_millis(600), true, true).unwrap().0;
+        let mut island = DiscMotion::default();
+        island.set_angle(angle);
+        let after_transition = now + Duration::from_secs(2);
+        assert!((island.sample(after_transition, true, true).unwrap().0 - angle).abs() < 0.0001);
+        assert!(island.sample(after_transition + Duration::from_millis(100), true, true).unwrap().0 > angle);
     }
 
     #[test]

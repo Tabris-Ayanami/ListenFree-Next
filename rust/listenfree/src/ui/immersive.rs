@@ -1814,7 +1814,6 @@ pub struct ImmersiveView {
     /// 沉浸模式下的舞台展示形态：Classic（ListenFree 经典双栏）、PosterWall（瀑布流海报墙）、KineticLyrics（随意跳动巨幕歌词）。
     stage_mode: ImmersiveStageMode,
     original_stage: original_stage::OriginalStage,
-    dynamic_cover: dynamic_cover::DynamicCoverController,
     dynamic_artwork_enabled: bool,
     classic_visible: Entity<bool>,
     classic_lyrics_visible: Entity<bool>,
@@ -2072,9 +2071,6 @@ impl ImmersiveView {
                 let preference=model.read(cx).interface.now_playing_background;
                 if next_dynamic_art != this.dynamic_artwork_enabled {
                     this.dynamic_artwork_enabled = next_dynamic_art;
-                    if !next_dynamic_art {
-                        this.dynamic_cover.suspend(cx);
-                    }
                     if this.active {
                         this.arm_backdrop(cx);
                         cx.notify();
@@ -2185,6 +2181,14 @@ impl ImmersiveView {
                 });
             }
 
+            #[cfg(windows)]
+            if let Some(player) = dynamic_cover::playback(cx) {
+                cx.observe(&player, |this: &mut ImmersiveView, _, cx| {
+                    if this.active && this.stage_mode == ImmersiveStageMode::Classic && !this.cover_in_transition {
+                        cx.notify();
+                    }
+                }).detach();
+            }
             ensure_analyzer(cx);
             let (spectrum_data, spectrum_viewers) =
                 if let Some(state) = cx.try_global::<SpectrumState>() {
@@ -2209,7 +2213,6 @@ impl ImmersiveView {
                 cover_in_transition: false,
                 stage_mode: ImmersiveStageMode::Classic,
                 original_stage: Default::default(),
-                dynamic_cover: Default::default(),
                 dynamic_artwork_enabled,
                 classic_visible,
                 classic_lyrics_visible,
@@ -2508,8 +2511,8 @@ impl ImmersiveView {
             return;
         }
         self.stage_mode = mode;
-        if mode != ImmersiveStageMode::Classic {
-            self.dynamic_cover.suspend(cx);
+        if self.active && mode != ImmersiveStageMode::Classic {
+            dynamic_cover::suspend_shared(cx);
         }
         self.original_stage.reset(cx);
         self.reset_comments(cx);
@@ -2616,10 +2619,17 @@ impl ImmersiveView {
         cx.notify();
     }
 
+    pub(super) fn vinyl_angle(&self, cx: &App) -> f32 {
+        self.vinyl_disc.read(cx).disc_angle()
+    }
+
+    pub(super) fn seed_vinyl_angle(&mut self, angle: f32, cx: &mut Context<Self>) {
+        self.vinyl_disc.update(cx, |v, cx| {v.seed_disc_angle(angle); cx.notify();});
+    }
+
     pub(super) fn set_morph_presentation(&mut self, visible:bool, hide_cover:bool, cx:&mut Context<Self>) {
         self.set_active(visible,cx);
-        if !visible || hide_cover {
-            self.dynamic_cover.suspend(cx);
+        if !visible {
             self.vinyl_disc.update(cx, |v, _| v.reset_motion());
         }
         if self.cover_in_transition != hide_cover {
@@ -2745,7 +2755,6 @@ impl ImmersiveView {
     }
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
-        self.dynamic_cover.reset(cx);
         self.vinyl_disc.update(cx, |v, _| v.deactivate());
         if self.stage_mode==ImmersiveStageMode::Original {self.stage_mode=ImmersiveStageMode::Classic;self.original_stage.reset(cx);let pref=cx.global::<SettingsGlobal>().model.read(cx).interface.now_playing_background;self.set_background_style(if self.uses_overflow(){NowPlayingBackgroundStyle::BlurredArtwork}else{pref},cx);}
         self.reset_comments(cx);
@@ -6631,9 +6640,11 @@ impl Render for ImmersiveView {
             && self.dynamic_artwork_enabled
             && *self.playback_state.read(cx) != PlaybackState::Stopped;
         let dynamic_cover_frame = if dynamic_cover_allowed {
-            self.dynamic_cover.render(playing, window, cx)
+            dynamic_cover::render_frame(window, cx)
         } else {
-            self.dynamic_cover.suspend_with_window(window, cx);
+            if self.active && self.stage_mode != ImmersiveStageMode::Classic && !self.cover_in_transition {
+                dynamic_cover::suspend_shared(cx);
+            }
             None
         };
 

@@ -590,6 +590,14 @@ impl VinylDiscView {
         handoff
     }
 
+    pub(super) fn disc_angle(&self) -> f32 {
+        self.disc_motion.angle()
+    }
+
+    pub(super) fn seed_disc_angle(&mut self, angle: f32) {
+        self.disc_motion.set_angle(angle);
+    }
+
     pub(super) fn reset_motion(&mut self) {
         self.disc_motion.reset();
     }
@@ -610,10 +618,13 @@ impl Render for VinylDiscView {
         let v = vinyl_layout::layout(vp.width.as_f32(), vp.height.as_f32(), cl.control_scale);
         let reduced = crate::ui::util::reduced_motion_enabled(cx);
         let spin_enabled = !reduced && !self.props.cover_in_transition;
-        let (disc_angle, disc_animating) = self
-            .disc_motion
-            .sample(Instant::now(), spin_enabled, self.props.playing)
-            .unwrap_or((0.0, false));
+        let (disc_angle, disc_animating) = if self.props.cover_in_transition && !reduced {
+            // Freeze the visible platter at its last angle until the shared
+            // cover finishes the morph; do not reset the grooves to zero.
+            (self.disc_motion.angle(), false)
+        } else {
+            self.disc_motion.sample(Instant::now(), spin_enabled, self.props.playing).unwrap_or((0.0, false))
+        };
         if disc_animating {
             // Always drive platter rotation independently of the video decoder
             // and the static cover's paint result. GPUI coalesces this request

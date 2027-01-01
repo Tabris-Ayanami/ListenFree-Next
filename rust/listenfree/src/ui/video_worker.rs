@@ -16,13 +16,33 @@ static ACTIVE_DECODERS:AtomicUsize=AtomicUsize::new(0);
 struct Permit;
 impl Permit{fn acquire()->Option<Self>{ACTIVE_DECODERS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<3).then_some(n+1)).ok().map(|_|Self)}}
 impl Drop for Permit{fn drop(&mut self){ACTIVE_DECODERS.fetch_sub(1,Ordering::AcqRel);}}
+/// Decoder admission is transient: dropping a Worker requests asynchronous
+/// shutdown, so its permit may remain occupied by the native decoder briefly.
+#[derive(Debug)]
+pub(super) enum StartError {
+    Busy,
+    Spawn(std::io::Error),
+}
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("上一个视频解码器尚未退出，请稍后重试"),
+            Self::Spawn(error) => write!(f, "{error}"),
+        }
+    }
+}
 impl Worker{
     pub fn start(path:PathBuf,clock:Clock,handle:usize)->Result<(Self,mpsc::Receiver<()>),String>{
-        Self::start_inner(path,clock,handle,false)
+        Self::start_inner(path,clock,handle,false).map_err(|error|error.to_string())
     }
-    pub fn start_loop(path:PathBuf,clock:Clock,handle:usize)->Result<(Self,mpsc::Receiver<()>),String>{Self::start_inner(path,clock,handle,true)}
-    fn start_inner(path:PathBuf,clock:Clock,handle:usize,looping:bool)->Result<(Self,mpsc::Receiver<()>),String>{
-        let permit=Permit::acquire().ok_or("上一个视频解码器尚未退出，请稍后重试")?;
+    pub fn start_loop(path:PathBuf,clock:Clock,handle:usize)->Result<(Self,mpsc::Receiver<()>),String>{
+        Self::try_start_loop(path,clock,handle).map_err(|error|error.to_string())
+    }
+    pub fn try_start_loop(path:PathBuf,clock:Clock,handle:usize)->Result<(Self,mpsc::Receiver<()>),StartError>{
+        Self::start_inner(path,clock,handle,true)
+    }
+    fn start_inner(path:PathBuf,clock:Clock,handle:usize,looping:bool)->Result<(Self,mpsc::Receiver<()>),StartError>{
+        let permit=Permit::acquire().ok_or(StartError::Busy)?;
         let(mut tx,rx)=mpsc::channel(1);
         let state=Arc::new(State{data:Mutex::new(Shared{clock,stop:false,frame:None,status:Status::Opening,position_ms:clock.video_ms(Instant::now())}),wake:Condvar::new()});
         let thread_state=state.clone();
@@ -33,7 +53,7 @@ impl Worker{
             if d.stop{return;}
             d.status=match result{Ok(())=>Status::Suspended,Err(e)=>Status::Failed(format!("{e:#}"))};d.frame=None;
             let _=tx.try_send(());
-        }).map_err(|e|e.to_string())?;
+        }).map_err(StartError::Spawn)?;
         Ok((Self{state},rx))
     }
     pub fn sync(&self,pos:u64,playing:bool,offset:i64)->bool{let mut d=self.state.data.lock().unwrap();let generation=d.clock.generation;if d.clock.update(pos,playing,offset,Instant::now()){if d.clock.generation!=generation{d.frame=None;d.status=Status::Opening;}self.state.wake.notify_all();}d.clock.generation!=generation}

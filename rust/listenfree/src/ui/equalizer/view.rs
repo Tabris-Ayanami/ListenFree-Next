@@ -59,6 +59,8 @@ fn synced_config(settings: &Settings) -> EqualizerSettings {
 pub struct EqualizerView {
     settings: Entity<Settings>,
     config: EqualizerSettings,
+    // Owned by the effects modal; ordinary tuning and hot reloads never write presets.
+    preset_edit_target: Option<u64>,
     sample_rate: u32,
     selected: Option<usize>,
     dragging: bool,
@@ -156,6 +158,7 @@ impl EqualizerView {
             Self {
                 settings,
                 config,
+                preset_edit_target: None,
                 sample_rate,
                 selected: None,
                 dragging: false,
@@ -172,6 +175,10 @@ impl EqualizerView {
                 focus_pending: false,
             }
         })
+    }
+
+    pub(crate) fn set_preset_edit_target(&mut self, target: Option<u64>) {
+        self.preset_edit_target = target;
     }
 
     /// 移除一个频段并保持选中项自洽。
@@ -279,7 +286,11 @@ impl EqualizerView {
         // 每次鼠标移动都重绘所有窗口。后沿保存直接读模型，settings.json 落盘时
         // 文件监视器会产生一次真正的通知。
         let config = self.config.clone();
+        let preset_edit_target = self.preset_edit_target;
         self.settings.update(cx, |settings, _| {
+            if let Some(id) = preset_edit_target {
+                settings.audio_presets.equalizer.update(id, config.bands.clone());
+            }
             settings.playback.equalizer = config;
         });
 

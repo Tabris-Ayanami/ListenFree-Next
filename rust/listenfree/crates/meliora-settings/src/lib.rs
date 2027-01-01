@@ -1,3 +1,4 @@
+pub mod audio_presets;
 pub mod download;
 pub mod equalizer;
 pub mod interface;
@@ -40,6 +41,8 @@ pub struct Settings {
     pub update: update::UpdateSettings,
     #[serde(default)]
     pub download: download::DownloadSettings,
+    #[serde(default)]
+    pub audio_presets: audio_presets::AudioPresets,
 }
 
 impl Settings {
@@ -56,6 +59,7 @@ impl Settings {
         self.playback.replaygain.fallback_preamp_db =
             clamp_finite(self.playback.replaygain.fallback_preamp_db, -6.0, 6.0, 0.0);
         self.playback.spatial.sanitize();
+        self.audio_presets.sanitize();
     }
 }
 
@@ -175,6 +179,7 @@ fn settings_from_value(value: &serde_json::Value) -> Option<Settings> {
         interface: section_or_default(object, "interface"),
         update: section_or_default(object, "update"),
         download: section_or_default(object, "download"),
+        audio_presets: section_or_default(object, "audio_presets"),
     })
 }
 

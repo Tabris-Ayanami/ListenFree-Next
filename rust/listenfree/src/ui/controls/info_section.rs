@@ -28,7 +28,7 @@ use gpui::{InteractiveElement, prelude::FluentBuilder, *};
 use meliora_core::sync::RecoveredRwLock;
 use meliora_library::types::Track;
 use meliora_playback::{queue::QueueItemUIData, thread::PlaybackState};
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 use super::observe_notify;
 
@@ -86,6 +86,7 @@ pub struct InfoSection {
     queue_artwork_path: Option<PathBuf>,
     queue_item_subscription: Option<Subscription>,
     island_cover_radius: Rc<Cell<f32>>,
+    island_disc_angle: Rc<Cell<Option<f32>>>,
     island_dynamic_cover: Entity<crate::ui::immersive::dynamic_cover::IslandDynamicCoverView>,
 }
 
@@ -107,9 +108,11 @@ impl InfoSection {
             let queue_model = cx.global::<Models>().queue.clone();
             let immersive_model = cx.global::<Models>().immersive.clone();
             let island_cover_radius = Rc::new(Cell::new(10.0f32));
+            let island_disc_angle = Rc::new(Cell::new(None));
             let island_dynamic_cover =
                 crate::ui::immersive::dynamic_cover::IslandDynamicCoverView::new(
                     island_cover_radius.clone(),
+                    island_disc_angle.clone(),
                     cx,
                 );
 
@@ -197,6 +200,7 @@ impl InfoSection {
                 queue_artwork_path: None,
                 queue_item_subscription: None,
                 island_cover_radius,
+                island_disc_angle,
                 island_dynamic_cover,
             };
             info_section.current_artwork
@@ -625,18 +629,23 @@ impl InfoSection {
 
     /// One artwork element for the whole detail transition. Use the same
     /// render-cache size and image identity as the final detail artwork.
-    pub(super) fn render_morph_cover(&self,width:f32,height:f32,radius:f32,right_fade:f32,cx:&App) -> AnyElement {
+    pub(super) fn render_morph_cover(&self,width:f32,height:f32,radius:f32,right_fade:f32,live_frame:Option<Arc<gpui::RenderImage>>,angle:Option<f32>,cx:&App) -> AnyElement {
         if let Some(ready) = crate::ui::immersive::dynamic_cover::ready_for_current(cx)
             && self.current_track_path.as_deref() == Some(ready.track_path.as_ref())
         {
-            let frame = ready.poster_frame;
+            let frame = live_frame.unwrap_or(ready.poster_frame);
             return div()
                 .id("now-playing-shared-cover")
                 .w(px(width))
                 .h(px(height))
                 .rounded(px(radius))
                 .overflow_hidden()
-                .child(if right_fade > 0.001 {
+                .child(if let Some(angle) = angle {
+                    canvas(|_, _, _| (), move |bounds, _, window, _| {
+                        let image_bounds = ObjectFit::Cover.get_bounds(bounds, frame.size(0));
+                        let _ = window.paint_image_with_uv_rotation(bounds, image_bounds, Corners::all(px(radius)), frame.clone(), 0, false, angle);
+                    }).size_full().into_any_element()
+                } else if right_fade > 0.001 {
                     let corners = Corners {
                         top_left: px(radius),
                         top_right: px(radius),
@@ -674,12 +683,14 @@ impl InfoSection {
         div().id("now-playing-shared-cover").w(px(width)).h(px(height)).rounded(px(radius))
             .when(key.is_none(),|d|d.bg(theme.album_art_background.opacity(1.-right_fade)))
             .overflow_hidden()
-            .when_some(key, |d,key| d.child(
-                managed_image(("now-playing-morph-art",self.image_element_key),key.clone())
+            .when_some(key, |d,key| d.child({
+                let art = managed_image(("now-playing-morph-art",self.image_element_key),key.clone())
                     .fallback_frame(self.current_artwork.for_current_track(&key, self.current_track_path.as_deref()))
                     .capture_current(self.current_artwork.clone())
                     .thumb_max(512).size_full().object_fit(ObjectFit::Cover).rounded(px(radius)).right_fade(right_fade)
-            )).into_any_element()
+                    ;
+                if let Some(angle) = angle { art.disc_texture(angle, false) } else { art }
+            })).into_any_element()
     }
 
     pub(crate) fn render_cover_slot(
@@ -693,6 +704,7 @@ impl InfoSection {
     ) -> AnyElement {
         if floating_island {
             self.island_cover_radius.set(corner_radius);
+            self.island_disc_angle.set(disc.map(|(angle, _)| angle));
         }
         let image_key = self.current_image_key(cx);
         let image_element_key = self.image_element_key;

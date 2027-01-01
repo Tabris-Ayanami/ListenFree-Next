@@ -16,11 +16,11 @@
 //! to zero and flushes any pending debounced edits.
 
 use meliora_ui_core::components::alert;
-use std::{f32::consts::PI, time::Duration};
+use std::{f32::consts::PI, time::{Duration, Instant}};
 
 use cntp_i18n::tr;
 use gpui::{
-    App, AppContext, BorderStyle, Bounds, ColorExt, Context, Corners, Edges, Element, ElementId,
+    AnyElement, App, AppContext, BorderStyle, Bounds, ColorExt, Context, Corners, Edges, Element, ElementId,
     Entity, FocusHandle, FontWeight, GlobalElementId, InspectorElementId, InteractiveElement,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, ParentElement, PathBuilder, Pixels,
     Refineable, Render, Role, Rgba, SharedString, StatefulInteractiveElement, Style,
@@ -30,7 +30,8 @@ use gpui::{
 use meliora_playback::interface::PlaybackInterface;
 use meliora_settings::{
     Settings, SettingsGlobal,
-    equalizer::{EqBandKind, EqBandSettings, EqualizerSettings},
+    audio_presets::{EqCurve, PresetLibrary, eq_curve_matches, spatial_matches, spatial_scene_meta},
+    equalizer::{EqualizerSettings, MAX_EQ_BANDS},
     replaygain::ReplayGainMode,
     save_settings,
     spatial::{
@@ -42,13 +43,13 @@ use meliora_settings::{
     },
 };
 use meliora_ui_core::{
-    components::slider::{SLIDER_CHANGE_INTERVAL, slider},
+    components::{input::{EnrichedInputAction, TextInput}, slider::{SLIDER_CHANGE_INTERVAL, slider}},
     glass::{self, Material},
 };
 
 use crate::ui::{
     components::{
-        icons::{LISTENFREE_CLOSE, icon},
+        icons::{LISTENFREE_CLOSE, PLUS, icon},
         modal::ModalActive,
         segmented_control::segmented_control,
         tooltip::build_tooltip,
@@ -63,184 +64,6 @@ enum EffectsTab {
     #[default]
     Equalizer,
     Spatial,
-}
-
-struct EqPreset {
-    label_zh: &'static str,
-    label_en: &'static str,
-    bands: &'static [(f64, f64, f64)],
-}
-
-const EQ_PRESETS: &[EqPreset] = &[
-    EqPreset {
-        label_zh: "平坦",
-        label_en: "Flat",
-        bands: &[],
-    },
-    EqPreset {
-        label_zh: "流行",
-        label_en: "Pop",
-        bands: &[
-            (60.0, 2.5, 1.0),
-            (250.0, -1.0, 1.2),
-            (1_000.0, 1.5, 1.0),
-            (3_500.0, 3.0, 1.2),
-            (10_000.0, 2.0, 0.9),
-        ],
-    },
-    EqPreset {
-        label_zh: "摇滚",
-        label_en: "Rock",
-        bands: &[
-            (60.0, 4.0, 0.9),
-            (180.0, 2.0, 1.1),
-            (750.0, -2.0, 1.2),
-            (3_000.0, 3.5, 1.1),
-            (8_000.0, 4.0, 0.9),
-        ],
-    },
-    EqPreset {
-        label_zh: "人声",
-        label_en: "Vocal",
-        bands: &[
-            (100.0, -2.0, 0.9),
-            (400.0, -1.0, 1.2),
-            (1_500.0, 3.0, 1.0),
-            (3_500.0, 4.0, 1.1),
-            (10_000.0, 1.0, 0.8),
-        ],
-    },
-    EqPreset {
-        label_zh: "重低音",
-        label_en: "Bass Boost",
-        bands: &[
-            (45.0, 5.5, 0.8),
-            (100.0, 4.5, 0.9),
-            (250.0, 1.5, 1.1),
-            (1_000.0, -0.5, 1.0),
-            (8_000.0, 1.0, 0.9),
-        ],
-    },
-    EqPreset {
-        label_zh: "古典",
-        label_en: "Classical",
-        bands: &[
-            (60.0, 2.0, 0.8),
-            (250.0, 1.0, 1.0),
-            (1_200.0, -1.0, 1.2),
-            (4_000.0, 2.0, 1.0),
-            (12_000.0, 3.5, 0.8),
-        ],
-    },
-    EqPreset {
-        label_zh: "电子",
-        label_en: "Electronic",
-        bands: &[
-            (50.0, 5.0, 0.85),
-            (140.0, 3.0, 1.0),
-            (600.0, -2.5, 1.2),
-            (2_800.0, 2.5, 1.1),
-            (10_000.0, 4.5, 0.9),
-        ],
-    },
-];
-
-fn spatial_scene_meta(preset: SpatialPreset, zh: bool) -> (&'static str, &'static str) {
-    match preset {
-        SpatialPreset::Off => {
-            if zh {
-                ("关闭", "原声直通")
-            } else {
-                ("Off", "Bit-exact bypass")
-            }
-        }
-        SpatialPreset::ConcertHall => {
-            if zh {
-                ("音乐厅", "宽广厅堂混响")
-            } else {
-                ("Concert Hall", "Expansive hall")
-            }
-        }
-        SpatialPreset::Theater => {
-            if zh {
-                ("剧场", "临场立体人声")
-            } else {
-                ("Theater", "Rich stage presence")
-            }
-        }
-        SpatialPreset::Club => {
-            if zh {
-                ("俱乐部", "澎湃低频律动")
-            } else {
-                ("Club", "Deep punchy bass")
-            }
-        }
-        SpatialPreset::Studio => {
-            if zh {
-                ("录音室", "精准近场监听")
-            } else {
-                ("Studio", "Tight near-field")
-            }
-        }
-        SpatialPreset::Surround3D => {
-            if zh {
-                ("3D 环绕", "全景声场延展")
-            } else {
-                ("3D Surround", "Panoramic wrap")
-            }
-        }
-        SpatialPreset::HeadphoneNatural => {
-            if zh {
-                ("耳机自然声场", "自然串扰减疲劳")
-            } else {
-                ("Headphone Natural", "Meier crossfeed")
-            }
-        }
-        SpatialPreset::Custom => {
-            if zh {
-                ("自定义声场", "精细声学调校")
-            } else {
-                ("Custom", "Tuned acoustic stage")
-            }
-        }
-    }
-}
-
-fn preset_matches(eq: &EqualizerSettings, preset: &EqPreset) -> bool {
-    if !eq.enabled {
-        return false;
-    }
-    if preset.bands.is_empty() {
-        return eq.bands.is_empty()
-            || eq
-                .bands
-                .iter()
-                .all(|b| !b.enabled || (b.kind == EqBandKind::Bell && b.gain_db.abs() < 0.05));
-    }
-    if eq.bands.len() != preset.bands.len() {
-        return false;
-    }
-    eq.bands.iter().zip(preset.bands).all(|(b, &(f, g, q))| {
-        b.enabled
-            && b.kind == EqBandKind::Bell
-            && (b.frequency - f).abs() < 1.0
-            && (b.gain_db - g).abs() < 0.05
-            && (b.q - q).abs() < 0.05
-    })
-}
-
-fn preset_bands(preset: &EqPreset) -> Vec<EqBandSettings> {
-    preset
-        .bands
-        .iter()
-        .map(|&(frequency, gain_db, q)| EqBandSettings {
-            kind: EqBandKind::Bell,
-            frequency,
-            gain_db,
-            q,
-            enabled: true,
-        })
-        .collect()
 }
 
 fn apply_eq_update(
@@ -269,13 +92,15 @@ fn apply_eq_update(
 fn apply_spatial_immediate(
     settings: &Entity<Settings>,
     cx: &mut App,
+    edit_target: Option<u64>,
     mutate: impl FnOnce(&mut SpatialAudioSettings),
 ) {
     let next = settings.update(cx, |s, cx| {
         mutate(&mut s.playback.spatial);
         s.playback.spatial.sanitize();
-        save_settings(cx, s);
         let spatial = s.playback.spatial;
+        if let Some(id) = edit_target { s.audio_presets.spatial.update(id, spatial); }
+        save_settings(cx, s);
         cx.notify();
         spatial
     });
@@ -516,17 +341,10 @@ fn soundstage_radar(
     dark: bool,
     zh: bool,
     theme: &Theme,
+    scene_title: SharedString,
 ) -> impl IntoElement {
     let enabled = spatial.enabled;
     let active_scale = if enabled { 1.0_f32 } else { 0.25_f32 };
-    let (scene_title, _) = spatial_scene_meta(
-        if enabled {
-            spatial.preset
-        } else {
-            SpatialPreset::Off
-        },
-        zh,
-    );
     let telemetry: SharedString = if enabled {
         if zh {
             format!(
@@ -926,12 +744,17 @@ fn spatial_slider_card(
                 .value(norm)
                 .on_change(move |t, _, cx| {
                     let next_val = (min + range * t).clamp(min, max);
+                    let edit_target = weak_drag.upgrade().and_then(|this| {
+                        this.read(cx).current_edit_target(EffectsTab::Spatial)
+                    });
                     let next_spatial = settings_drag.update(cx, |s, _| {
                         s.playback.spatial.enabled = true;
                         s.playback.spatial.preset = SpatialPreset::Custom;
                         apply_drag(&mut s.playback.spatial, next_val);
                         s.playback.spatial.sanitize();
-                        s.playback.spatial
+                        let next = s.playback.spatial;
+                        if let Some(id) = edit_target { s.audio_presets.spatial.update(id, next); }
+                        next
                     });
                     if cx.has_global::<PlaybackInterface>() {
                         cx.global::<PlaybackInterface>()
@@ -945,7 +768,10 @@ fn spatial_slider_card(
                     }
                 })
                 .on_double_click(move |_, cx| {
-                    apply_spatial_immediate(&settings, cx, |spatial| {
+                    let edit_target = weak_self.upgrade().and_then(|this| {
+                        this.read(cx).current_edit_target(EffectsTab::Spatial)
+                    });
+                    apply_spatial_immediate(&settings, cx, edit_target, |spatial| {
                         spatial.preset = SpatialPreset::Custom;
                         apply(spatial, default_value);
                     });
@@ -956,8 +782,20 @@ fn spatial_slider_card(
         )
 }
 
+struct PresetRename {
+    tab: EffectsTab,
+    id: u64,
+    chinese: bool,
+    input: Entity<TextInput>,
+}
+
 pub(crate) struct AudioEffectsModal {
     tab: EffectsTab,
+    editing_presets: bool,
+    edit_phase: f32,
+    edit_motion: Option<(Instant,f32,f32)>,
+    edit_target: Option<u64>,
+    preset_rename: Option<PresetRename>,
     eq: Entity<EqualizerView>,
     settings: Entity<Settings>,
     focus_handle: FocusHandle,
@@ -974,6 +812,8 @@ impl AudioEffectsModal {
             cx.observe(&eq, |_, _, cx| cx.notify()).detach();
             meliora_ui_core::canvas_background::observe_palette(cx, |_, cx| cx.notify()).detach();
             cx.on_release(|this: &mut Self, cx| {
+                this.finish_preset_rename(cx);
+                this.eq.update(cx, |view, _| view.set_preset_edit_target(None));
                 if this.save_task.take().is_some() {
                     this.settings
                         .update(cx, |settings, cx| save_settings(cx, settings));
@@ -982,6 +822,11 @@ impl AudioEffectsModal {
             .detach();
             Self {
                 tab: EffectsTab::Equalizer,
+                editing_presets: false,
+                edit_phase: 0.0,
+                edit_motion: None,
+                edit_target: None,
+                preset_rename: None,
                 eq,
                 settings,
                 focus_handle: cx.focus_handle(),
@@ -1015,12 +860,286 @@ impl AudioEffectsModal {
         }));
     }
 
+    fn current_edit_target(&self, tab: EffectsTab) -> Option<u64> {
+        if self.editing_presets && self.tab == tab { self.edit_target } else { None }
+    }
+
+    fn set_edit_target(&mut self, target: Option<u64>, cx: &mut App) {
+        self.edit_target = target;
+        let eq_target = self.current_edit_target(EffectsTab::Equalizer);
+        self.eq.update(cx, |view, _| view.set_preset_edit_target(eq_target));
+    }
+
+    fn finish_preset_rename(&mut self, cx: &mut App) {
+        let Some(rename) = self.preset_rename.take() else { return; };
+        let name = rename.input.read(cx).content.clone();
+        self.settings.update(cx, |settings, cx| {
+            let changed = match rename.tab {
+                EffectsTab::Equalizer => settings.audio_presets.equalizer.rename(rename.id, name.as_ref(), rename.chinese),
+                EffectsTab::Spatial => settings.audio_presets.spatial.rename(rename.id, name.as_ref(), rename.chinese),
+            };
+            if changed {
+                save_settings(cx, settings);
+                cx.notify();
+            }
+        });
+    }
+
+    fn toggle_preset_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_preset_rename(cx);
+        self.editing_presets = !self.editing_presets;
+        self.edit_motion=Some((Instant::now(),self.edit_phase,if self.editing_presets{1.0}else{0.0}));
+        let target = if self.editing_presets {
+            let s = self.settings.read(cx);
+            match self.tab {
+                EffectsTab::Equalizer => s.audio_presets.equalizer.selected
+                    .filter(|&id| s.audio_presets.equalizer.get(id).is_some_and(|p| eq_curve_matches(&s.playback.equalizer.bands, &p.value)))
+                    .or_else(|| s.audio_presets.equalizer.matching_id(|v| eq_curve_matches(&s.playback.equalizer.bands, v))),
+                EffectsTab::Spatial => s.audio_presets.spatial.matching_id(|v| spatial_matches(s.playback.spatial, *v)),
+            }
+        } else { None };
+        self.set_edit_target(target, cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn begin_preset_rename(&mut self, id: u64, chinese: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let name: Option<SharedString> = {
+            let settings = self.settings.read(cx);
+            match self.tab {
+                EffectsTab::Equalizer => settings.audio_presets.equalizer.get(id).map(|p| p.label(chinese).to_owned().into()),
+                EffectsTab::Spatial => settings.audio_presets.spatial.get(id).map(|p| p.label(chinese).to_owned().into()),
+            }
+        };
+        let Some(name) = name else { return; };
+        let tab = self.tab;
+        let weak = cx.entity().downgrade();
+        let focus = cx.focus_handle();
+        let input = TextInput::new(cx, focus.clone(), Some(name), None, Some(Box::new(move |action, window, cx| {
+            if matches!(action, EnrichedInputAction::Accept | EnrichedInputAction::Next | EnrichedInputAction::Previous) {
+                // The TextInput is still borrowed by its action handler. Commit
+                // after the current event so reading the field cannot re-enter it.
+                let weak = weak.clone();
+                window.defer(cx, move |window, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| {
+                            if this.preset_rename.as_ref().is_some_and(|r| r.id == id && r.tab == tab) {
+                                this.finish_preset_rename(cx);
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            }
+        })));
+        input.update(cx, |input, cx| input.select_all_text(cx));
+        self.preset_rename = Some(PresetRename { tab, id, chinese, input });
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn choose_preset(&mut self, tab: EffectsTab, id: u64, chinese: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab != tab { return; }
+        self.finish_preset_rename(cx);
+        match tab {
+            EffectsTab::Equalizer => {
+                if self.settings.read(cx).audio_presets.equalizer.get(id).is_none() { return; }
+                // Preserve legacy EQ selection semantics: enable the EQ and
+                // apply the frequency curve, but leave volume compensation alone.
+                apply_eq_update(&self.settings, &self.eq, true, cx, |s| {
+                    if let Some(curve) = s.audio_presets.equalizer.select(id) {
+                        s.playback.equalizer.bands = curve;
+                        s.playback.equalizer.enabled = true;
+                    }
+                });
+            }
+            EffectsTab::Spatial => {
+                let next = self.settings.update(cx, |s, cx| {
+                    let next = s.audio_presets.spatial.select(id)?;
+                    s.playback.spatial = next;
+                    s.playback.spatial.sanitize();
+                    save_settings(cx, s);
+                    cx.notify();
+                    Some(s.playback.spatial)
+                });
+                let Some(next) = next else { return; };
+                if cx.has_global::<PlaybackInterface>() {
+                    cx.global::<PlaybackInterface>().set_spatial_audio(next);
+                }
+            }
+        }
+        if self.editing_presets {
+            self.set_edit_target(Some(id), cx);
+            self.begin_preset_rename(id, chinese, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn add_preset(&mut self, tab: EffectsTab, chinese: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_presets || self.tab != tab { return; }
+        self.finish_preset_rename(cx);
+        let id = self.settings.update(cx, |s, cx| {
+            let id = match tab {
+                EffectsTab::Equalizer => {
+                    let mut current = s.playback.equalizer.clone();
+                    current.bands.truncate(MAX_EQ_BANDS);
+                    current.sanitize();
+                    s.audio_presets.equalizer.add(current.bands)
+                }
+                EffectsTab::Spatial => {
+                    let mut current = s.playback.spatial;
+                    current.sanitize();
+                    s.audio_presets.spatial.add(current)
+                }
+            };
+            save_settings(cx, s);
+            cx.notify();
+            id
+        });
+        self.set_edit_target(Some(id), cx);
+        self.begin_preset_rename(id, chinese, window, cx);
+        cx.notify();
+    }
+
+    fn remove_preset(&mut self, tab: EffectsTab, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_presets || self.tab != tab { return; }
+        self.finish_preset_rename(cx);
+        if self.edit_target == Some(id) { self.set_edit_target(None, cx); }
+        self.settings.update(cx, |s, cx| {
+            let removed = match tab {
+                EffectsTab::Equalizer => s.audio_presets.equalizer.remove(id),
+                EffectsTab::Spatial => s.audio_presets.spatial.remove(id),
+            };
+            if removed {
+                // The live playback parameters deliberately remain unchanged.
+                save_settings(cx, s);
+                cx.notify();
+            }
+        });
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn preset_name_element(&self, tab: EffectsTab, id: u64, label: SharedString,
+                           chinese: bool, weak: gpui::WeakEntity<Self>) -> AnyElement {
+        if self.editing_presets {
+            if let Some(rename) = self.preset_rename.as_ref().filter(|r| r.tab == tab && r.id == id) {
+                return div().w(px(105.0)).min_w(px(0.0)).child(rename.input.clone()).into_any_element();
+            }
+        }
+        let key = match tab { EffectsTab::Equalizer => "eq-preset-name", EffectsTab::Spatial => "spatial-preset-name" };
+        div()
+            .id((key, id))
+            .max_w(px(220.0))
+            .min_w(px(0.0))
+            .truncate()
+            .cursor_pointer()
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                if let Some(this) = weak.upgrade() {
+                    this.update(cx, |this, cx| this.choose_preset(tab, id, chinese, window, cx));
+                }
+            })
+            .child(label)
+            .into_any_element()
+    }
+
+    fn preset_remove_button(&self, tab: EffectsTab, id: u64, dark: bool, chinese: bool,
+                            weak: gpui::WeakEntity<Self>) -> gpui::Stateful<gpui::Div> {
+        let key = match tab { EffectsTab::Equalizer => "eq-preset-remove", EffectsTab::Spatial => "spatial-preset-remove" };
+        div()
+            .id((key, id))
+            .size(px(17.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .bg(glass::pill_tint(dark, false))
+            .hover(move |s| s.bg(glass::pill_hover_tint(dark, false)))
+            .tooltip(build_tooltip(if chinese { "删除预设" } else { "Delete preset" }))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                if let Some(this) = weak.upgrade() {
+                    this.update(cx, |this, cx| this.remove_preset(tab, id, window, cx));
+                }
+            })
+            .child(icon(LISTENFREE_CLOSE).size(px(9.0)).text_color(if dark { rgb(0xff453a) } else { rgb(0xff3b30) }))
+    }
+
+    fn preset_remove_slot(&self,tab:EffectsTab,id:u64,dark:bool,chinese:bool,weak:gpui::WeakEntity<Self>)->gpui::Div {
+        div().w(px(17.0*self.edit_phase)).h(px(17.0)).flex_shrink_0().overflow_hidden()
+            .opacity(self.edit_phase).child(self.preset_remove_button(tab,id,dark,chinese,weak))
+    }
+
+    fn preset_add_button(&self, tab: EffectsTab, dark: bool, chinese: bool, theme: &Theme,
+                         weak: gpui::WeakEntity<Self>) -> gpui::Stateful<gpui::Div> {
+        let (key, side, material) = match tab {
+            EffectsTab::Equalizer => ("eq-preset-add", 27.0, Material::GlassPill),
+            EffectsTab::Spatial => ("spatial-preset-add", 39.0, Material::GlassCard),
+        };
+        div()
+            .id(key)
+            .size(px(side))
+            .flex_shrink_0()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .backdrop_filter(material.filters())
+            .shadow(vec![glass::pill_shadow(dark)])
+            .border_1()
+            .border_color(glass::rim_border(dark))
+            .bg(glass::pill_tint(dark, false))
+            .hover(move |s| s.bg(glass::pill_hover_tint(dark, false)))
+            .tooltip(build_tooltip(if chinese { "添加当前音效为预设" } else { "Add current effect as preset" }))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                if let Some(this) = weak.upgrade() {
+                    this.update(cx, |this, cx| this.add_preset(tab, chinese, window, cx));
+                }
+            })
+            .child(icon(PLUS).size(px(13.0)).text_color(theme.text))
+    }
+
+    fn preset_add_slot(&self,tab:EffectsTab,dark:bool,chinese:bool,theme:&Theme,weak:gpui::WeakEntity<Self>)->gpui::Div {
+        let side=if tab==EffectsTab::Equalizer{27.0}else{39.0};
+        div().w(px(side*self.edit_phase)).h(px(side)).flex_shrink_0().overflow_hidden()
+            .opacity(self.edit_phase).child(self.preset_add_button(tab,dark,chinese,theme,weak))
+    }
+
+    fn preset_edit_button(&self, tab: EffectsTab, dark: bool, chinese: bool, theme: &Theme,
+                          weak: gpui::WeakEntity<Self>) -> gpui::Stateful<gpui::Div> {
+        let key = match tab { EffectsTab::Equalizer => "eq-preset-edit", EffectsTab::Spatial => "spatial-preset-edit" };
+        let label = if self.editing_presets {
+            if chinese { "完成" } else { "Done" }
+        } else if chinese { "编辑" } else { "Edit" };
+        let mut button = glass_action_pill(key, label, dark, theme);
+        if self.editing_presets {
+            let hover = theme.button_primary_hover;
+            button = button.bg(theme.button_primary).text_color(theme.button_primary_text).hover(move |s| s.bg(hover));
+        }
+        button.on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, cx| this.toggle_preset_edit(window, cx));
+            }
+        })
+    }
+
     fn render_eq_tab(
         &self,
         eq_settings: &EqualizerSettings,
+        presets: &PresetLibrary<EqCurve>,
         dark: bool,
         zh: bool,
         theme: &Theme,
+        weak_self: gpui::WeakEntity<Self>,
     ) -> impl IntoElement {
         let eq_enabled = eq_settings.enabled;
         let eq_comp = eq_settings.volume_compensation;
@@ -1038,65 +1157,59 @@ impl AudioEffectsModal {
         }
         .into();
 
-        let mut presets_row = div().flex().flex_wrap().items_center().gap(px(6.0));
-        for (preset_idx, preset) in EQ_PRESETS.iter().enumerate() {
-            let active = preset_matches(eq_settings, preset);
-            let settings_for_preset = self.settings.clone();
-            let eq_for_preset = self.eq.clone();
-            let label = if zh { preset.label_zh } else { preset.label_en };
-            let hover_bg = if active {
-                theme.button_primary_hover
-            } else {
-                glass::pill_hover_tint(dark, false)
-            };
+        let editing = self.editing_presets;
+        let edit_target = self.current_edit_target(EffectsTab::Equalizer);
+        let active_id = edit_target.or_else(|| {
+            eq_settings.enabled.then(|| presets.matching_id(|v| eq_curve_matches(&eq_settings.bands, v))).flatten()
+        });
+        let mut presets_row = div().id("eq-presets-list")
+            .min_w(px(0.0)).max_w_full().max_h(px(105.0)).overflow_y_scroll()
+            .flex().flex_wrap().items_center().gap(px(6.0));
+        for preset in &presets.presets {
+            let id = preset.id;
+            let active = active_id == Some(id);
+            let label: SharedString = preset.label(zh).to_owned().into();
+            let hover_bg = if active { theme.button_primary_hover } else { glass::pill_hover_tint(dark, false) };
             let hover_text = theme.text;
-            presets_row = presets_row.child(
-                div()
-                    .id(("eq-preset", preset_idx))
-                    .px(px(11.0))
-                    .py(px(4.5))
-                    .rounded_full()
-                    .text_xs()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .cursor_pointer()
-                    .backdrop_filter(Material::GlassPill.filters())
-                    .shadow(vec![glass::pill_shadow(dark)])
-                    .border_1()
-                    .border_color(if active {
-                        rgba(0xffffff_4a)
-                    } else {
-                        glass::rim_border(dark)
-                    })
-                    .bg(if active {
-                        theme.button_primary
-                    } else {
-                        glass::pill_tint(dark, false)
-                    })
-                    .text_color(if active {
-                        theme.button_primary_text
-                    } else {
-                        theme.text_secondary
-                    })
-                    .hover(move |s| {
-                        if active {
-                            s.bg(hover_bg)
-                        } else {
-                            s.bg(hover_bg).text_color(hover_text)
-                        }
-                    })
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        apply_eq_update(&settings_for_preset, &eq_for_preset, true, cx, |s| {
-                            s.playback.equalizer.enabled = true;
-                            s.playback.equalizer.bands = preset_bands(preset);
-                        });
-                    })
-                    .child(label),
-            );
+            let weak = weak_self.clone();
+            let mut capsule = div()
+                .id(("eq-preset", id))
+                .px(px(11.0))
+                .py(px(4.5))
+                .rounded_full()
+                .flex().items_center().gap(px(6.0*self.edit_phase))
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .cursor_pointer()
+                .backdrop_filter(Material::GlassPill.filters())
+                .shadow(vec![glass::pill_shadow(dark)])
+                .border_1()
+                .border_color(if active { rgba(0xffffff_4a) } else { glass::rim_border(dark) })
+                .bg(if active { theme.button_primary } else { glass::pill_tint(dark, false) })
+                .text_color(if active { theme.button_primary_text } else { theme.text_secondary })
+                .hover(move |s| {
+                    if active { s.bg(hover_bg) } else { s.bg(hover_bg).text_color(hover_text) }
+                })
+                .child(self.preset_name_element(EffectsTab::Equalizer, id, label, zh, weak_self.clone()));
+            if self.edit_phase>0.001 {
+                capsule = capsule.child(self.preset_remove_slot(EffectsTab::Equalizer, id, dark, zh, weak_self.clone()));
+            }
+            if !editing {
+                capsule = capsule.on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| this.choose_preset(EffectsTab::Equalizer, id, zh, window, cx));
+                    }
+                });
+            }
+            presets_row = presets_row.child(capsule);
+        }
+        if self.edit_phase>0.001 {
+            presets_row = presets_row.child(self.preset_add_slot(EffectsTab::Equalizer, dark, zh, theme, weak_self.clone()));
+        } else if !editing&&presets.presets.is_empty() {
+            presets_row = presets_row.child(div().text_xs().text_color(theme.text_secondary)
+                .child(if zh { "暂无预设" } else { "No presets" }));
         }
 
         div()
@@ -1175,7 +1288,9 @@ impl AudioEffectsModal {
                                     ),
                             )
                             .child(
-                                glass_action_pill(
+                                div().flex().items_center().gap(px(6.0))
+                                .child(self.preset_edit_button(EffectsTab::Equalizer, dark, zh, theme, weak_self.clone()))
+                                .child(glass_action_pill(
                                     "eq-reset-button",
                                     if zh { "重置" } else { "Reset" },
                                     dark,
@@ -1195,9 +1310,12 @@ impl AudioEffectsModal {
                                         cx,
                                         |s| {
                                             s.playback.equalizer.bands.clear();
+                                            if let Some(id) = edit_target {
+                                                s.audio_presets.equalizer.update(id, Vec::new());
+                                            }
                                         },
                                     );
-                                }),
+                                })),
                             ),
                     )
                     .child(
@@ -1234,6 +1352,7 @@ impl AudioEffectsModal {
     fn render_spatial_tab(
         &self,
         spatial: SpatialAudioSettings,
+        presets: &PresetLibrary<SpatialAudioSettings>,
         dark: bool,
         zh: bool,
         theme: &Theme,
@@ -1244,93 +1363,78 @@ impl AudioEffectsModal {
         let settings_reset = self.settings.clone();
         let accent = theme.button_primary;
 
-        let build_scene_card = |idx: usize, preset: SpatialPreset| {
-            let active = if preset == SpatialPreset::Off {
-                !enabled
-            } else {
-                enabled && spatial.preset == preset
-            };
-            let (name, desc) = spatial_scene_meta(preset, zh);
-            let settings_card = self.settings.clone();
-            div()
-                .id(("spatial-scene", idx))
-                .flex_1()
-                .min_w(px(0.0))
-                .px(px(11.0))
-                .py(px(8.0))
-                .rounded(px(14.0))
+        let editing = self.editing_presets;
+        let edit_target = self.current_edit_target(EffectsTab::Spatial);
+        let active_id = edit_target.or_else(|| presets.matching_id(|v| spatial_matches(spatial, *v)));
+        let scene_title: SharedString = active_id.and_then(|id| presets.get(id))
+            .map(|p| p.label(zh).to_owned().into())
+            .unwrap_or_else(|| spatial_scene_meta(
+                if enabled { SpatialPreset::Custom } else { SpatialPreset::Off }, zh
+            ).0.into());
+
+        let mut scene_rows = div().w_full().flex().flex_col().gap(px(7.0));
+        // Preserve four scene cards per row in normal mode. The edit state
+        // gives each card extra room for the name and the delete control.
+        let columns = if editing { 2 } else { 4 };
+        let mut row = div().w_full().flex().items_center().gap(px(8.0));
+        let mut in_row = 0;
+        for preset in &presets.presets {
+            if in_row == columns {
+                scene_rows = scene_rows.child(row);
+                row = div().w_full().flex().items_center().gap(px(8.0));
+                in_row = 0;
+            }
+            let id = preset.id;
+            let active = active_id == Some(id);
+            let label: SharedString = preset.label(zh).to_owned().into();
+            let desc: SharedString = preset.description(zh)
+                .unwrap_or(if zh { "自定义声场" } else { "Custom soundstage" }).to_owned().into();
+            let weak = weak_self.clone();
+            let mut scene = div().id(("spatial-scene", id))
+                .flex_1().min_w(px(0.0))
+                .px(px(11.0)).py(px(8.0)).rounded(px(14.0))
                 .cursor_pointer()
                 .backdrop_filter(Material::GlassCard.filters())
                 .shadow(vec![glass::pill_shadow(dark)])
                 .border_1()
-                .border_color(if active {
-                    accent.opacity(0.85)
-                } else {
-                    glass::rim_border(dark)
-                })
-                .bg(if active {
-                    accent.opacity(if dark { 0.28 } else { 0.18 })
-                } else {
-                    glass::pill_tint(dark, false)
-                })
-                .hover(move |s| {
-                    if active {
-                        s.bg(accent.opacity(if dark { 0.34 } else { 0.24 }))
-                    } else {
-                        s.bg(glass::pill_hover_tint(dark, false))
-                    }
-                })
-                .on_click(move |_, _, cx| {
+                .border_color(if active { accent.opacity(0.85) } else { glass::rim_border(dark) })
+                .bg(if active { accent.opacity(if dark { 0.28 } else { 0.18 }) } else { glass::pill_tint(dark, false) })
+                .hover(move |s| if active { s.bg(accent.opacity(if dark { 0.34 } else { 0.24 })) }
+                    else { s.bg(glass::pill_hover_tint(dark, false)) })
+                .flex().flex_col().gap(px(2.0))
+                .child(
+                    div().flex().items_center().justify_between().gap(px(6.0))
+                        .child(div().flex_1().min_w(px(0.0)).text_xs()
+                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(theme.text).truncate()
+                            .child(self.preset_name_element(EffectsTab::Spatial, id, label, zh, weak_self.clone())))
+                        .when(active, |d| d.child(div().size(px(6.0)).rounded_full().bg(accent).flex_shrink_0()))
+                        .when(self.edit_phase>0.001, |d| d.child(self.preset_remove_slot(EffectsTab::Spatial, id, dark, zh, weak_self.clone())))
+                )
+                .child(div().text_size(px(10.5)).text_color(theme.text_secondary).truncate().child(desc));
+            if !editing {
+                scene = scene.on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    apply_spatial_immediate(&settings_card, cx, |s| s.apply_preset(preset));
-                })
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(theme.text)
-                                .truncate()
-                                .child(name),
-                        )
-                        .when(active, |row| {
-                            row.child(
-                                div()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(accent)
-                                    .flex_shrink_0(),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(theme.text_secondary)
-                        .truncate()
-                        .child(desc),
-                )
-        };
-
-        let mut row1 = div().w_full().flex().items_stretch().gap(px(8.0));
-        for (idx, &preset) in SpatialPreset::SCENES[..4].iter().enumerate() {
-            row1 = row1.child(build_scene_card(idx, preset));
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| this.choose_preset(EffectsTab::Spatial, id, zh, window, cx));
+                    }
+                });
+            }
+            row = row.child(scene);
+            in_row += 1;
         }
-        let mut row2 = div().w_full().flex().items_stretch().gap(px(8.0));
-        for (offset, &preset) in SpatialPreset::SCENES[4..].iter().enumerate() {
-            row2 = row2.child(build_scene_card(offset + 4, preset));
+        if self.edit_phase>0.001 {
+            if in_row == columns {
+                scene_rows = scene_rows.child(row);
+                row = div().w_full().flex().items_center().gap(px(8.0));
+            }
+            row = row.child(self.preset_add_slot(EffectsTab::Spatial, dark, zh, theme, weak_self.clone()));
+            scene_rows = scene_rows.child(row);
+        } else if in_row > 0 {
+            scene_rows = scene_rows.child(row);
+        } else {
+            scene_rows = scene_rows.child(div().text_xs().text_color(theme.text_secondary)
+                .child(if zh { "暂无预设" } else { "No presets" }));
         }
 
         let fmt_db = |v: f32| {
@@ -1450,7 +1554,7 @@ impl AudioEffectsModal {
                         dark,
                         theme,
                         self.settings.clone(),
-                        weak_self,
+                        weak_self.clone(),
                         |s, v| s.vocal_clarity_db = v,
                     )),
             );
@@ -1488,7 +1592,7 @@ impl AudioEffectsModal {
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             let next = !enabled;
-                            apply_spatial_immediate(&settings_power, cx, |s| {
+                            apply_spatial_immediate(&settings_power, cx, None, |s| {
                                 s.enabled = next;
                                 if next && s.preset == SpatialPreset::Off {
                                     s.preset = SpatialPreset::Custom;
@@ -1497,7 +1601,9 @@ impl AudioEffectsModal {
                         }),
                     )
                     .child(
-                        glass_action_pill(
+                        div().flex().items_center().gap(px(6.0))
+                        .child(self.preset_edit_button(EffectsTab::Spatial, dark, zh, theme, weak_self.clone()))
+                        .child(glass_action_pill(
                             "spatial-reset-button",
                             if zh { "重置" } else { "Reset" },
                             dark,
@@ -1510,22 +1616,14 @@ impl AudioEffectsModal {
                         }))
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
-                            apply_spatial_immediate(&settings_reset, cx, |s| {
+                            apply_spatial_immediate(&settings_reset, cx, edit_target, |s| {
                                 *s = SpatialAudioSettings::default();
                             });
-                        }),
+                        })),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.0))
-                    .child(row1)
-                    .child(row2),
-            )
-            .child(soundstage_radar(spatial, accent, dark, zh, theme))
+            .child(scene_rows)
+            .child(soundstage_radar(spatial, accent, dark, zh, theme, scene_title))
             .child(sliders_grid)
     }
 }
@@ -1534,6 +1632,12 @@ impl Render for AudioEffectsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         cx.global::<ModalActive>()
             .mark(window.window_handle().window_id());
+        if let Some((start,from,target))=self.edit_motion {
+            let t=if crate::ui::util::reduced_motion_enabled(cx){1.0}else{(start.elapsed().as_secs_f32()/0.16).clamp(0.0,1.0)};
+            let eased=1.0-(1.0-t).powi(3);
+            self.edit_phase=from+(target-from)*eased;
+            if t>=1.0{self.edit_motion=None;}else{window.request_animation_frame();}
+        }
         if self.first_render {
             self.first_render = false;
             self.focus_handle.focus(window, cx);
@@ -1562,6 +1666,7 @@ impl Render for AudioEffectsModal {
         let weak_self = cx.entity().downgrade();
         let weak_for_tab = weak_self.clone();
         let weak_for_preamp = weak_self.clone();
+        let weak_for_escape = weak_self.clone();
 
         let vp = window.viewport_size();
         let card_w = (f32::from(vp.width) - 48.0).clamp(460.0, 860.0);
@@ -1598,6 +1703,11 @@ impl Render for AudioEffectsModal {
                 if let Some(this) = weak_for_tab.upgrade() {
                     this.update(cx, |this, cx| {
                         if this.tab != *tab {
+                            this.finish_preset_rename(cx);
+                            this.editing_presets = false;
+                            this.edit_phase=0.0;
+                            this.edit_motion=None;
+                            this.set_edit_target(None, cx);
                             this.tab = *tab;
                             cx.notify();
                         }
@@ -1780,9 +1890,18 @@ impl Render for AudioEffectsModal {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(|ev: &KeyDownEvent, _, cx| {
+            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    Self::close(cx);
+                    let cancelled_name = weak_for_escape.upgrade().is_some_and(|entity| {
+                        entity.update(cx, |this, cx| {
+                            if this.preset_rename.take().is_some() {
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                                true
+                            } else { false }
+                        })
+                    });
+                    if !cancelled_name { Self::close(cx); }
                     cx.stop_propagation();
                 }
             })
@@ -1829,10 +1948,12 @@ impl Render for AudioEffectsModal {
             )
             .map(|card| match self.tab {
                 EffectsTab::Equalizer => {
-                    card.child(self.render_eq_tab(&eq_settings, dark, zh, &theme))
+                    card.child(self.render_eq_tab(&eq_settings, &self.settings.read(cx).audio_presets.equalizer,
+                        dark, zh, &theme, weak_self))
                 }
                 EffectsTab::Spatial => card.child(self.render_spatial_tab(
                     spatial_settings,
+                    &self.settings.read(cx).audio_presets.spatial,
                     dark,
                     zh,
                     &theme,

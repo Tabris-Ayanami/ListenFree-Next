@@ -12,7 +12,7 @@
 //!
 //! Decoding reuses `video_worker::Worker::start_loop` (native Windows Media Foundation silent
 //! hardware video decode, zero FFmpeg dependency). GPU `RenderImage` tiles are explicitly
-//! dropped on frame replacement, track switch, transition, setting toggle, or window hide.
+//! dropped on frame replacement, track switch, setting toggle, or window hide.
 
 use std::{
     cell::Cell,
@@ -26,8 +26,8 @@ use std::{
 #[cfg(any(test, all(windows, any(feature = "online", feature = "online_sources"))))]
 use std::time::SystemTime;
 
-#[cfg(all(windows, any(feature = "online", feature = "online_sources")))]
-use std::time::Duration;
+#[cfg(any(windows,test))]
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, Context, Entity, Global, IntoElement, ObjectFit, ParentElement, Render,
@@ -48,8 +48,6 @@ use meliora_core::sync::RecoveredRwLock;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(windows)]
-use std::time::Instant;
 
 use crate::ui::{
     models::{Models, PlaybackInfo},
@@ -59,10 +57,9 @@ use crate::ui::{
 #[cfg(windows)]
 use crate::ui::{
     video_clock::Clock,
-    video_worker::{self, Status, Worker},
+    video_worker::{self, StartError, Status, Worker},
 };
 
-use super::ImmersiveView;
 
 const MAX_LOCAL_SIDECAR_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(any(test, all(windows, any(feature = "online", feature = "online_sources"))))]
@@ -1476,6 +1473,11 @@ pub(crate) fn init_hub(cx: &mut App) {
     }
     let entity = DynamicCoverHub::new(cx);
     cx.set_global(DynamicCoverHubGlobal(entity));
+    #[cfg(windows)]
+    {
+        let playback = DynamicCoverPlayback::new(cx);
+        cx.set_global(DynamicCoverPlaybackGlobal(playback));
+    }
 }
 
 pub(crate) fn hub(cx: &App) -> Option<Entity<DynamicCoverHub>> {
@@ -1884,9 +1886,32 @@ impl DynamicCoverHub {
     }
 }
 
+// Waiting for a decoder permit must not disable a matched motion cover for
+// the entire track. Debounce busy retries and wake even on non-spinning covers,
+// whose otherwise stationary poster may not produce a future render by itself.
+#[cfg(any(windows,test))]
+#[derive(Default)]
+struct BusyRetry {
+    until: Option<Instant>,
+}
+#[cfg(any(windows,test))]
+impl BusyRetry {
+    const DELAY: Duration = Duration::from_millis(350);
+
+    fn due(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+    fn defer(&mut self, now: Instant) -> Duration {
+        self.until = Some(now + Self::DELAY);
+        Self::DELAY
+    }
+    fn clear(&mut self) {
+        self.until = None;
+    }
+}
 #[cfg(windows)]
 #[derive(Default)]
-pub(super) struct DynamicCoverController {
+pub(crate) struct DynamicCoverPlayback {
     // The hub is the sole resolver. A revision changes whenever the matched
     // current-track video changes, including settings disable/re-enable.
     revision: Option<u64>,
@@ -1896,15 +1921,63 @@ pub(super) struct DynamicCoverController {
     frame: Option<Arc<RenderImage>>,
     resume_ms: u64,
     failed: bool,
+    busy_retry: BusyRetry,
 }
 
 #[cfg(windows)]
-impl DynamicCoverController {
+impl DynamicCoverPlayback {
+    fn new(cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
+            let info = cx.global::<PlaybackInfo>().clone();
+            let settings = cx.global::<SettingsGlobal>().model.clone();
+            cx.observe(&info.current_track, |this: &mut Self, _, cx| {
+                this.reconcile(cx);
+                cx.notify();
+            }).detach();
+            cx.observe(&info.playback_state, |this: &mut Self, state, cx| {
+                if *state.read(cx) == PlaybackState::Stopped {
+                    this.reset(cx);
+                } else if *state.read(cx) != PlaybackState::Playing {
+                    this.pause();
+                }
+                cx.notify();
+            }).detach();
+            cx.observe(&settings, |this: &mut Self, _, cx| {
+                this.reconcile(cx);
+                cx.notify();
+            }).detach();
+            if let Some(hub) = hub(cx) {
+                cx.observe(&hub, |this: &mut Self, _, cx| {
+                    this.reconcile(cx);
+                    cx.notify();
+                }).detach();
+            }
+            Self::default()
+        })
+    }
+
+    fn reconcile(&mut self, cx: &mut App) {
+        let ready_revision = ready_for_current(cx).map(|ready| ready.revision);
+        if self.revision != ready_revision {
+            self.reset(cx);
+        }
+    }
+
+    fn pause(&mut self) {
+        self.worker_generation = 0;
+        self.wake_task = None;
+        self.busy_retry.clear();
+        if let Some(worker) = self.worker.take() {
+            self.resume_ms = worker.position_ms();
+        }
+    }
+
     /// Suspends active decoding and releases any retained GPU frame via `cx.defer`.
     /// Preserves the matched revision and position for brief transitions.
     pub fn suspend(&mut self, cx: &mut App) {
         self.worker_generation = 0;
         self.wake_task = None;
+        self.busy_retry.clear();
         if let Some(worker) = self.worker.take() {
             self.resume_ms = worker.position_ms();
         }
@@ -1917,6 +1990,7 @@ impl DynamicCoverController {
     pub fn suspend_with_window(&mut self, window: &mut Window, _cx: &mut App) {
         self.worker_generation = 0;
         self.wake_task = None;
+        self.busy_retry.clear();
         if let Some(worker) = self.worker.take() {
             self.resume_ms = worker.position_ms();
         }
@@ -1925,8 +1999,7 @@ impl DynamicCoverController {
         }
     }
 
-    /// Full teardown on `ImmersiveView::deactivate()`: stops this decoder and
-    /// drops its frame. The shared hub can continue serving the island.
+    /// Full teardown on identity change or playback stop, not presentation changes.
     pub fn reset(&mut self, cx: &mut App) {
         self.suspend(cx);
         self.revision = None;
@@ -1943,7 +2016,8 @@ impl DynamicCoverController {
                 self.resume_ms = worker.position_ms();
             }
             self.wake_task = None;
-            if matches!(status, Status::Failed(_)) {
+            if let Status::Failed(error) = status {
+                tracing::warn!(%error, "dynamic cover decoder stopped; retaining matching poster");
                 self.failed = true;
             }
             if let Some(old) = self.frame.take() {
@@ -1956,7 +2030,7 @@ impl DynamicCoverController {
         &mut self,
         playing: bool,
         window: &mut Window,
-        cx: &mut Context<ImmersiveView>,
+        cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
         let hwnd = HasWindowHandle::window_handle(window)
             .ok()
@@ -1989,11 +2063,7 @@ impl DynamicCoverController {
         if !playing {
             // Pause decoding without dropping the last matching dynamic frame.
             // The platter's angle is frozen by DiscMotion independently.
-            if let Some(worker) = self.worker.take() {
-                self.resume_ms = worker.position_ms();
-            }
-            self.worker_generation = 0;
-            self.wake_task = None;
+            self.pause();
             return self.frame.clone().or_else(|| Some(ready.poster_frame.clone()));
         }
 
@@ -2003,7 +2073,8 @@ impl DynamicCoverController {
             if matches!(status, Status::Failed(_) | Status::Suspended) {
                 self.worker = None;
                 self.wake_task = None;
-                if matches!(status, Status::Failed(_)) {
+                if let Status::Failed(error) = status {
+                    tracing::warn!(%error, "dynamic cover decoder stopped; retaining matching poster");
                     self.failed = true;
                 }
                 if let Some(old) = self.frame.take() {
@@ -2017,13 +2088,14 @@ impl DynamicCoverController {
             }
         }
 
-        if self.worker.is_none() && !self.failed {
-            match Worker::start_loop(
+        if self.worker.is_none() && !self.failed && self.busy_retry.due(Instant::now()) {
+            match Worker::try_start_loop(
                 ready.mp4_path.clone(),
                 Clock::new(self.resume_ms, true, 0, Instant::now()),
                 hwnd,
             ) {
                 Ok((worker, mut rx)) => {
+                    self.busy_retry.clear();
                     self.worker = Some(worker);
                     self.worker_generation = WORKER_GENERATION.fetch_add(1, Ordering::Relaxed);
                     let generation = self.worker_generation;
@@ -2031,7 +2103,7 @@ impl DynamicCoverController {
                         while rx.next().await.is_some() {
                             if weak
                                 .update(cx, |this, cx| {
-                                    this.dynamic_cover.retire_if_terminal(generation, cx);
+                                    this.retire_if_terminal(generation, cx);
                                     cx.notify();
                                 })
                                 .is_err()
@@ -2041,8 +2113,16 @@ impl DynamicCoverController {
                         }
                     }));
                 }
-                Err(_) => {
-                    // Keep the already matched dynamic poster if video startup fails.
+                Err(StartError::Busy) => {
+                    let delay = self.busy_retry.defer(Instant::now());
+                    self.wake_task = Some(cx.spawn(async move |weak, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = weak.update(cx, |_, cx| cx.notify());
+                    }));
+                }
+                Err(StartError::Spawn(error)) => {
+                    // Keep the already matched dynamic poster on a genuine startup error.
+                    tracing::warn!(%error, "dynamic cover decoder thread could not start");
                     self.failed = true;
                 }
             }
@@ -2055,42 +2135,9 @@ impl DynamicCoverController {
     }
 }
 
-#[cfg(not(windows))]
-#[derive(Default)]
-pub(super) struct DynamicCoverController;
-
-#[cfg(not(windows))]
-impl DynamicCoverController {
-    pub fn suspend(&mut self, _cx: &mut App) {}
-    pub fn suspend_with_window(&mut self, _window: &mut Window, _cx: &mut App) {}
-    pub fn reset(&mut self, _cx: &mut App) {}
-    pub fn render(
-        &mut self,
-        _playing: bool,
-        _window: &mut Window,
-        _cx: &mut Context<ImmersiveView>,
-    ) -> Option<Arc<RenderImage>> {
-        None
-    }
-}
-
-/// Lightweight looping video decoder for the Floating Island `#album-art` cover slot.
-/// Suspends immediately when Now Playing opens, playback pauses/stops, window hides,
-/// or track changes so at most one dynamic cover decoder runs at a time.
-#[cfg(windows)]
-#[derive(Default)]
-pub(crate) struct IslandDynamicCoverPlayer {
-    mp4_path: Option<PathBuf>,
-    worker: Option<Worker>,
-    wake_task: Option<Task<()>>,
-    worker_generation: u64,
-    frame: Option<Arc<RenderImage>>,
-    resume_ms: u64,
-    failed: bool,
-}
 
 #[cfg(windows)]
-impl Drop for IslandDynamicCoverPlayer {
+impl Drop for DynamicCoverPlayback {
     fn drop(&mut self) {
         if let Some(old) = self.frame.take() {
             queue_orphan_tile_drop(old);
@@ -2099,277 +2146,108 @@ impl Drop for IslandDynamicCoverPlayer {
 }
 
 #[cfg(windows)]
-impl IslandDynamicCoverPlayer {
-    pub fn suspend(&mut self, cx: &mut App) {
-        self.worker_generation = 0;
-        self.wake_task = None;
-        if let Some(worker) = self.worker.take() {
-            self.resume_ms = worker.position_ms();
-        }
-        if let Some(old) = self.frame.take() {
-            cx.defer(move |cx| cx.drop_image(old, None));
-        }
-    }
+struct DynamicCoverPlaybackGlobal(Entity<DynamicCoverPlayback>);
+#[cfg(windows)]
+impl Global for DynamicCoverPlaybackGlobal {}
 
-    pub fn suspend_with_window(&mut self, window: &mut Window, _cx: &mut App) {
-        self.worker_generation = 0;
-        self.wake_task = None;
-        if let Some(worker) = self.worker.take() {
-            self.resume_ms = worker.position_ms();
-        }
-        if let Some(old) = self.frame.take() {
-            let _ = window.drop_image(old);
-        }
-    }
-
-    pub fn reset_track(&mut self, cx: &mut App) {
-        self.suspend(cx);
-        self.mp4_path = None;
-        self.resume_ms = 0;
-        self.failed = false;
-    }
-
-    fn retire_if_terminal(&mut self, generation: u64, cx: &mut App) {
-        if generation != self.worker_generation {
-            return;
-        }
-        if let Some(status) = self.worker.as_ref().and_then(Worker::terminal_status) {
-            if let Some(worker) = self.worker.take() {
-                self.resume_ms = worker.position_ms();
-            }
-            self.wake_task = None;
-            if matches!(status, Status::Failed(_)) {
-                self.failed = true;
-            }
-            if let Some(old) = self.frame.take() {
-                cx.defer(move |cx| cx.drop_image(old, None));
-            }
-        }
-    }
-
-    pub fn render(
-        &mut self,
-        mp4_path: &Path,
-        window: &mut Window,
-        cx: &mut Context<IslandDynamicCoverView>,
-    ) -> Option<Arc<RenderImage>> {
-        let hwnd = HasWindowHandle::window_handle(window)
-            .ok()
-            .and_then(|h| match h.as_raw() {
-                RawWindowHandle::Win32(w) => Some(w.hwnd.get() as usize),
-                _ => None,
-            });
-        let Some(hwnd) = hwnd.filter(|&h| video_worker::visible(h)) else {
-            self.suspend_with_window(window, cx);
-            return None;
-        };
-
-        if self.mp4_path.as_deref() != Some(mp4_path) {
-            self.suspend_with_window(window, cx);
-            self.mp4_path = Some(mp4_path.to_path_buf());
-            self.resume_ms = 0;
-            self.failed = false;
-        }
-
-        if let Some(worker) = &self.worker {
-            let (status, frame) = worker.take();
-            self.resume_ms = worker.position_ms();
-            if matches!(status, Status::Failed(_) | Status::Suspended) {
-                self.worker = None;
-                self.wake_task = None;
-                if matches!(status, Status::Failed(_)) {
-                    self.failed = true;
-                }
-                if let Some(old) = self.frame.take() {
-                    let _ = window.drop_image(old);
-                }
-            }
-            if let Some(frame) = frame
-                && let Some(old) = self.frame.replace(frame)
-            {
-                let _ = window.drop_image(old);
-            }
-        }
-
-        if self.worker.is_none() && !self.failed {
-            match Worker::start_loop(
-                mp4_path.to_path_buf(),
-                Clock::new(self.resume_ms, true, 0, Instant::now()),
-                hwnd,
-            ) {
-                Ok((worker, mut rx)) => {
-                    self.worker = Some(worker);
-                    self.worker_generation = WORKER_GENERATION.fetch_add(1, Ordering::Relaxed);
-                    let generation = self.worker_generation;
-                    self.wake_task = Some(cx.spawn(async move |weak, cx| {
-                        while rx.next().await.is_some() {
-                            if weak
-                                .update(cx, |this, cx| {
-                                    this.player.retire_if_terminal(generation, cx);
-                                    cx.notify();
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }));
-                }
-                Err(_) => {
-                    self.failed = true;
-                }
-            }
-        }
-
-        self.frame.clone()
-    }
+#[cfg(windows)]
+pub(crate) fn playback(cx: &App) -> Option<Entity<DynamicCoverPlayback>> {
+    cx.try_global::<DynamicCoverPlaybackGlobal>().map(|g| g.0.clone())
 }
 
-#[cfg(not(windows))]
-#[derive(Default)]
-pub(crate) struct IslandDynamicCoverPlayer;
-
-#[cfg(not(windows))]
-impl IslandDynamicCoverPlayer {
-    pub fn suspend(&mut self, _cx: &mut App) {}
-    pub fn suspend_with_window(&mut self, _window: &mut Window, _cx: &mut App) {}
-    pub fn reset_track(&mut self, _cx: &mut App) {}
-    pub fn render(
-        &mut self,
-        _mp4_path: &Path,
-        _window: &mut Window,
-        _cx: &mut Context<IslandDynamicCoverView>,
-    ) -> Option<Arc<RenderImage>> {
-        None
+/// Exactly one presentation (island, shared morph or detail) consumes the
+/// current decoder frame. Presentation transitions do not retire the worker.
+pub(crate) fn render_frame(window: &mut Window, cx: &mut App) -> Option<Arc<RenderImage>> {
+    #[cfg(windows)]
+    {
+        let entity = playback(cx)?;
+        let playing = *cx.global::<PlaybackInfo>().playback_state.read(cx) == PlaybackState::Playing;
+        return entity.update(cx, |this, cx| this.render(playing, window, cx));
     }
+    #[cfg(not(windows))]
+    { let _ = (window, cx); None }
 }
 
-/// Self-contained GPUI child view mounted inside Floating Island `#album-art`
-/// so `InfoSection::render_cover_slot` stays immutable while live video playback
-/// gets full `&mut self, window, cx` access and instant suspension on immersive entry.
+pub(crate) fn suspend_shared(cx: &mut App) {
+    #[cfg(windows)]
+    if let Some(player) = playback(cx) {
+        player.update(cx, |this, cx| this.suspend(cx));
+    }
+    #[cfg(not(windows))]
+    let _ = cx;
+}
+
+/// GPUI child view consuming the same video decoder used by Now Playing.
 pub(crate) struct IslandDynamicCoverView {
-    player: IslandDynamicCoverPlayer,
     corner_radius: Rc<Cell<f32>>,
+    disc_angle: Rc<Cell<Option<f32>>>,
 }
 
 impl IslandDynamicCoverView {
-    pub(crate) fn new(corner_radius: Rc<Cell<f32>>, cx: &mut App) -> Entity<Self> {
+    pub(crate) fn new(corner_radius: Rc<Cell<f32>>, disc_angle: Rc<Cell<Option<f32>>>, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             let immersive = cx.global::<Models>().immersive.clone();
-            let playback = cx.global::<PlaybackInfo>().clone();
+            let playback_info = cx.global::<PlaybackInfo>().clone();
             let settings = cx.global::<SettingsGlobal>().model.clone();
-
-            cx.observe(&immersive, |this: &mut Self, flag, cx| {
-                if *flag.read(cx) {
-                    this.player.suspend(cx);
-                }
-                cx.notify();
-            })
-            .detach();
-            cx.observe(&playback.playback_state, |this: &mut Self, state, cx| {
-                if *state.read(cx) != PlaybackState::Playing {
-                    this.player.suspend(cx);
-                }
-                cx.notify();
-            })
-            .detach();
-            cx.observe(&playback.current_track, |this: &mut Self, _, cx| {
-                this.player.reset_track(cx);
-                cx.notify();
-            })
-            .detach();
-            cx.observe(&settings, |this: &mut Self, model, cx| {
-                let s = &model.read(cx).interface;
-                if !s.dynamic_artwork_enabled || s.reduced_motion {
-                    this.player.suspend(cx);
-                }
-                cx.notify();
-            })
-            .detach();
-
+            cx.observe(&immersive, |_, _, cx| cx.notify()).detach();
+            cx.observe(&playback_info.playback_state, |_, _, cx| cx.notify()).detach();
+            cx.observe(&playback_info.current_track, |_, _, cx| cx.notify()).detach();
+            cx.observe(&settings, |_, _, cx| cx.notify()).detach();
             if let Some(hub_entity) = hub(cx) {
-                cx.observe(&hub_entity, |this: &mut Self, _, cx| {
-                    if ready_for_current(cx).is_none() {
-                        this.player.reset_track(cx);
+                cx.observe(&hub_entity, |_, _, cx| cx.notify()).detach();
+            }
+            #[cfg(windows)]
+            if let Some(player) = playback(cx) {
+                cx.observe(&player, |_, _, cx| {
+                    if !*cx.global::<Models>().immersive.read(cx) && !meliora_ui_core::canvas_background::detail_morph_active() {
+                        cx.notify();
                     }
-                    cx.notify();
-                })
-                .detach();
-            } else {
-                let weak = cx.weak_entity();
-                cx.defer(move |cx| {
-                    let _ = weak.update(cx, |_this, cx| {
-                        if let Some(hub_entity) = hub(cx) {
-                            cx.observe(&hub_entity, |this: &mut Self, _, cx| {
-                                if ready_for_current(cx).is_none() {
-                                    this.player.reset_track(cx);
-                                }
-                                cx.notify();
-                            })
-                            .detach();
-                            cx.notify();
-                        }
-                    });
-                });
+                }).detach();
             }
-
-            Self {
-                player: IslandDynamicCoverPlayer::default(),
-                corner_radius,
-            }
+            Self { corner_radius, disc_angle }
         })
     }
 }
-
 impl Render for IslandDynamicCoverView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let radius = self.corner_radius.get();
         let immersive = *cx.global::<Models>().immersive.read(cx);
         let morphing = meliora_ui_core::canvas_background::detail_morph_active();
-        let playing = *cx.global::<PlaybackInfo>().playback_state.read(cx) == PlaybackState::Playing;
-        let reduced = reduced_motion_enabled(cx);
-        let enabled = cx
-            .global::<SettingsGlobal>()
-            .model
-            .read(cx)
-            .interface
-            .dynamic_artwork_enabled;
-
-        let ready = if !immersive && enabled && !reduced {
-            ready_for_current(cx)
-        } else {
-            None
-        };
-        let Some(ready) = ready else {
-            self.player.suspend_with_window(window, cx);
+        if immersive || morphing {
+            return div().size_full();
+        }
+        let Some(frame) = render_frame(window, cx) else {
             return div().size_full();
         };
-
-        let frame = if playing && !morphing {
-            self.player
-                .render(&ready.mp4_path, window, cx)
-                .unwrap_or_else(|| ready.poster_frame.clone())
-        } else {
-            self.player.suspend_with_window(window, cx);
-            ready.poster_frame.clone()
-        };
-
-        div()
-            .size_full()
-            .rounded(px(radius))
-            .overflow_hidden()
-            .child(
-                img(frame)
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .rounded(px(radius)),
-            )
+        div().size_full().rounded(px(radius)).overflow_hidden().child(
+            if let Some(angle) = self.disc_angle.get() {
+                gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    let image_bounds = ObjectFit::Cover.get_bounds(bounds, frame.size(0));
+                    let _ = window.paint_image_with_uv_rotation(bounds, image_bounds,
+                        gpui::Corners::all(px(radius)), frame.clone(), 0, false, angle);
+                }).size_full().into_any_element()
+            } else {
+                img(frame).size_full().object_fit(ObjectFit::Cover).rounded(px(radius)).into_any_element()
+            }
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_admission_retry_is_bounded_and_resettable() {
+        let now = Instant::now();
+        let mut retry = BusyRetry::default();
+        assert!(retry.due(now));
+        assert_eq!(retry.defer(now), BusyRetry::DELAY);
+        assert!(!retry.due(now + Duration::from_millis(349)));
+        assert!(retry.due(now + BusyRetry::DELAY));
+        retry.clear();
+        assert!(retry.due(now));
+    }
 
     #[test]
     fn sidecar_discovery_prefers_track_stem_then_standard_names() {

@@ -128,6 +128,7 @@ pub(crate) struct MainWindow {
     pub(crate) artwork_background: Entity<super::global_background::GlobalBackground>,
     detail_motion: DetailMotion,
     detail_source: Option<super::controls::DetailAnchor>,
+    detail_morph_angle: Option<f32>,
     detail_queue_motion: QueueMotion,
     main_queue_motion: QueueMotion,
 }
@@ -220,6 +221,28 @@ impl Render for MainWindow {
         let morph=self.detail_motion.update_with_style(morph_now,immersive,reduced,super::util::motion_style(cx));
         meliora_ui_core::canvas_background::set_detail_morph_active(morph.moving);
         let cover_target=self.immersive_view.read(cx).morph_cover_target(vw,vh);
+        // Capture the last painted platter phase before the hidden view resets
+        // its motion. Keep the actual phase throughout the shared-element morph.
+        let vinyl = self.immersive_view.read(cx).uses_vinyl();
+        if !vinyl || reduced { self.detail_morph_angle = None; }
+        if morph.moving && vinyl && !reduced && self.detail_morph_angle.is_none() {
+            self.detail_morph_angle = Some(if morph.target_open {
+                self.controls.read(cx).cover_angle()
+            } else {
+                self.immersive_view.read(cx).vinyl_angle(cx)
+            });
+        }
+        if !morph.moving {
+            if let Some(angle) = self.detail_morph_angle.take() {
+                if vinyl && !reduced {
+                    if immersive {
+                        self.immersive_view.update(cx, |view,cx|view.seed_vinyl_angle(angle,cx));
+                    } else {
+                        self.controls.update(cx, |controls,cx|controls.accept_detail_angle(angle,cx));
+                    }
+                }
+            }
+        }
         self.immersive_view.update(cx, |view,cx| view.set_morph_presentation(immersive||morph.moving,morph.moving&&cover_target.is_some(),cx));
         // Capture the old optical light before the moving shell takes
         // ownership and the source island resets its local animation.
@@ -678,6 +701,7 @@ impl Render for MainWindow {
                     .child(div().absolute().inset_0().occlude().on_any_mouse_down(|_,_,cx|cx.stop_propagation()))
                     .when_some(cover_target,|root,target| {
                         let cover=source.cover.cover_arc(target,morph.cover);
+                        let live_frame = super::immersive::dynamic_cover::render_frame(window,cx);
                         let lift=(morph.cover*std::f32::consts::PI).sin().clamp(0.0,1.0);
                         root.child(frame(cover).id("shared-cover-morph-hitbox").cursor_pointer().occlude()
                             .shadow(vec![
@@ -693,7 +717,7 @@ impl Render for MainWindow {
                                 if morph.target_open {super::immersive::set_immersive(false,cx)} else {super::immersive::open_now_playing(cx)}
                             })
                             .child(self.controls.read(cx).morph_cover(cover,
-                                if self.immersive_view.read(cx).uses_overflow(){morph.cover*morph.cover*(3.-2.*morph.cover)}else{0.},cx)))
+                                if self.immersive_view.read(cx).uses_overflow(){morph.cover*morph.cover*(3.-2.*morph.cover)}else{0.},live_frame,self.detail_morph_angle,cx)))
                     })
                     .child(self.toast_layer.clone())
             })
@@ -1137,6 +1161,7 @@ fn build_main_window(
         cx.on_release(|_: &mut MainWindow, cx| {
             #[cfg(windows)]
             crate::controllers::taskbar::retire(cx);
+            super::immersive::dynamic_cover::suspend_shared(cx);
             crate::ui::desktop_lyrics::close(cx);
             meliora_settings::flush_pending_settings();
         })
@@ -1187,6 +1212,7 @@ fn build_main_window(
             artwork_background: timed_build("artwork_background", &mut view_build_us, || cx.new(super::global_background::GlobalBackground::new)),
             detail_motion: DetailMotion::new(*immersive.read(cx)),
             detail_source: None,
+            detail_morph_angle: None,
             detail_queue_motion: QueueMotion::new(),
             main_queue_motion: QueueMotion::new(),
             album_mosaic,
