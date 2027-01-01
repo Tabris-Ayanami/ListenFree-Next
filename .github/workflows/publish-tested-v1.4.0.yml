@@ -1,0 +1,121 @@
+name: Publish already tested Windows v1.4.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-tested-v1.4.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: listenfree-publish-tested-v1.4.0
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'Tabris-Ayanami/ListenFree-Next' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    env:
+      RELEASE_COMMIT: c94137cfc431aa2b3fb5a65055491cbac6a7fc91
+      RELEASE_TAG: v1.4.0
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Confirm exact source already passed native tests and package exists
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testedRun = gh api "repos/$env:GH_REPO/actions/runs/53174282973" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $testedRun.head_sha -ne '91510856d713bb56078fe148526708efbe25c4cb' -or $testedRun.head_branch -ne 'main') { throw 'Unexpected prior tested workflow' }
+          $testedJob = gh api "repos/$env:GH_REPO/actions/jobs/164663195749" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $testedJob.run_id -ne 53174282973) { throw 'Unexpected prior tested job' }
+          foreach ($name in @('Check out exact approved v1.4 source','Build Windows x64 MSVC stable binaries and native HLSL','Test update transport, lyrics, immersive and shared cover','Package stable binaries using Inno Setup')) {
+            $match = @($testedJob.steps | Where-Object name -eq $name)
+            if ($match.Count -ne 1 -or $match[0].conclusion -ne 'success') { throw "Prior required step not successful: $name" }
+          }
+          $builtRun = gh api "repos/$env:GH_REPO/actions/runs/53185212799" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $builtRun.head_sha -ne 'f29195ba4975b1f8f2901cd1d7a42be94b44af01' -or $builtRun.head_branch -ne 'main') { throw 'Unexpected installer workflow' }
+          $builtJob = gh api "repos/$env:GH_REPO/actions/jobs/164697778101" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $builtJob.run_id -ne 53185212799) { throw 'Unexpected installer job' }
+          foreach ($name in @('Check out exact approved v1.4 source','Build Windows x64 MSVC stable binaries and native HLSL','Package stable binaries using Inno Setup','Preserve exact installer for publishing')) {
+            $match = @($builtJob.steps | Where-Object name -eq $name)
+            if ($match.Count -ne 1 -or $match[0].conclusion -ne 'success') { throw "Installer required step not successful: $name" }
+          }
+          foreach ($entry in @(@{sha='91510856d713bb56078fe148526708efbe25c4cb'},@{sha='f29195ba4975b1f8f2901cd1d7a42be94b44af01'})) {
+            $encoded = gh api "repos/$env:GH_REPO/contents/.github/workflows/release-v1.4.0.yml?ref=$($entry.sha)" --jq .content
+            if ($LASTEXITCODE) { throw 'Unable to read pinned workflow source' }
+            $workflowText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($encoded -join '')))
+            if (!$workflowText.Contains("RELEASE_COMMIT: $env:RELEASE_COMMIT") -or !$workflowText.Contains("ref: $env:RELEASE_COMMIT")) { throw 'Workflow source mismatch' }
+          }
+          $artifact = gh api "repos/$env:GH_REPO/actions/artifacts/18420872201" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $artifact.expired -or $artifact.name -ne 'listenfree-v1.4.0-verified-installer' -or $artifact.workflow_run.id -ne 53185212799 -or $artifact.digest -ne 'sha256:5869e50225e09c53bb6d80e25ed83a072140cd1573d660365af1a0fbf4b00a4b') { throw 'Unexpected artifact identity' }
+          Write-Host "Exact source $env:RELEASE_COMMIT passed native Windows tests in run 53174282973; same source rebuilt and packaged in run 53185212799."
+      - name: Download verified installer from original build run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: listenfree-v1.4.0-verified-installer
+          path: artifacts/v1-installer
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: 53185212799
+      - name: Re-verify transferred package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-Item -LiteralPath artifacts/v1-installer/ListenFree-Next-v1.4.0-windows-x64-setup.exe
+          $digest = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
+          if ((Get-Content artifacts/v1-installer/SHA256SUMS.txt -Raw).Trim() -ne "$digest  $($setup.Name)") { throw 'Transferred checksum mismatch' }
+          Write-Host "Verified transferred installer: $($setup.Name), $($setup.Length) bytes, SHA-256 $digest"
+      - name: Upload draft and publish only verified installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-Item -LiteralPath artifacts/v1-installer/ListenFree-Next-v1.4.0-windows-x64-setup.exe
+          $checksum = Get-Item -LiteralPath artifacts/v1-installer/SHA256SUMS.txt
+          $refs = @(git ls-remote "https://github.com/$env:GH_REPO.git" "refs/tags/$env:RELEASE_TAG" "refs/tags/$env:RELEASE_TAG^{}")
+          if ($LASTEXITCODE -or $refs.Count) { throw 'Tag already exists or reference check failed' }
+          $latest = gh api "repos/$env:GH_REPO/releases/latest" --jq .tag_name
+          if ($LASTEXITCODE -or $latest.Trim() -ne 'v1.3.0') { throw 'Unexpected latest version; refusing to overwrite' }
+          $releases = @(gh api "repos/$env:GH_REPO/releases?per_page=100" | ConvertFrom-Json)
+          if ($LASTEXITCODE -or @($releases | Where-Object tag_name -eq $env:RELEASE_TAG).Count) { throw 'Release already exists; do not create another draft' }
+          $notes = Join-Path $env:RUNNER_TEMP 'listenfree-v1.4.0-notes.md'
+          @'
+          ## 视觉与交互
+          - 普通界面圆角统一采用 GPU 连续曲率轮廓，图片、描边、玻璃与阴影共用几何；保留真圆与胶囊，普通 Windows 主窗口加入四角遮罩。
+          - 首页、搜索、歌曲、专辑等右键菜单统一图标和深浅灰悬停。沉浸页右上窗口控制独立唤出，下载管理删除图标统一为垃圾桶。
+          - 修复唱片详情切换封面的交接，并统一动态封面匹配、同轴旋转与暂停恢复。
+          - 修复普通 LRC/逐字歌词近时间重复、译文附着，以及间奏三点独立聚焦。
+          
+          ## 软件更新
+          - GitHub Release 直链下载，使用系统代理与正常 VPN 路由，失败时自动断连续接、显示实时速度和预计剩余时间。
+          - 现有 v1.3.0 用户可检查软件更新、下载校验后原目录升级并重启；数据目录保留。v1.4.0 的新下载逻辑会在后续更新时生效。
+          - 安装包未做 Authenticode 签名，SHA256SUMS.txt 可用于手动核对。
+          
+          Windows x64 MSVC/HLSL 正式构建。实际 Windows DWM 外轮廓、动态封面和 VPN 更新仍需本机体验验收。
+          '@ | Set-Content -LiteralPath $notes -Encoding utf8
+          gh release create $env:RELEASE_TAG $setup.FullName $checksum.FullName --target $env:RELEASE_COMMIT --draft --title 'ListenFree Next v1.4.0 · 连续曲率圆角、唱片与歌词修复' --notes-file $notes
+          if ($LASTEXITCODE) { throw 'Draft upload failed; stable version not published' }
+          # The tag endpoint does not expose unpublished drafts. Find the exact
+          # draft by list and verify/download metadata by immutable release ID.
+          $matches = @(gh api "repos/$env:GH_REPO/releases?per_page=100" | ConvertFrom-Json | Where-Object { $_.tag_name -eq $env:RELEASE_TAG })
+          if ($LASTEXITCODE -or $matches.Count -ne 1 -or !$matches[0].draft -or $matches[0].prerelease -or $matches[0].target_commitish -ne $env:RELEASE_COMMIT) { throw 'Unexpected draft' }
+          $releaseId = $matches[0].id
+          $release = gh api "repos/$env:GH_REPO/releases/$releaseId" | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$release.draft -or @($release.assets).Count -ne 2) { throw 'Unexpected draft assets' }
+          foreach ($local in @($setup,$checksum)) {
+            $remote = @($release.assets | Where-Object name -eq $local.Name)
+            $sha = (Get-FileHash -Algorithm SHA256 $local.FullName).Hash.ToLowerInvariant()
+            if ($remote.Count -ne 1 -or $remote[0].state -ne 'uploaded' -or $remote[0].size -ne $local.Length -or $remote[0].digest -ne "sha256:$sha") { throw "Remote digest mismatch: $($local.Name)" }
+          }
+          $published = gh api --method PATCH "repos/$env:GH_REPO/releases/$releaseId" -F draft=false -f make_latest=true | ConvertFrom-Json
+          if ($LASTEXITCODE -or $published.draft -or $published.prerelease -or $published.tag_name -ne $env:RELEASE_TAG) { throw 'Publishing verified draft failed' }
+          $tagSha = gh api "repos/$env:GH_REPO/git/ref/tags/$env:RELEASE_TAG" --jq .object.sha
+          if ($LASTEXITCODE -or $tagSha.Trim() -ne $env:RELEASE_COMMIT) { throw 'Published tag points to wrong source' }
+          $latest = gh api "repos/$env:GH_REPO/releases/latest" --jq .tag_name
+          if ($LASTEXITCODE -or $latest.Trim() -ne $env:RELEASE_TAG) { throw 'Latest version verification failed' }
