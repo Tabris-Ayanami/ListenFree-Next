@@ -93,6 +93,7 @@ pub(super) struct OriginalSettings {
     clear_collections_pending:bool,
     clear_index_pending: bool,
     duplicate_analysis:Option<Entity<super::duplicate_analysis::DuplicateAnalysis>>,
+    library_health:Option<Entity<super::library_health::LibraryHealth>>,
     #[cfg(feature = "online_sources")]
     account_host: Option<account_host::AccountHost>,
 
@@ -756,6 +757,7 @@ impl OriginalSettings {
                 clear_collections_pending:false,
                 clear_index_pending: false,
                 duplicate_analysis:None,
+                library_health:None,
                 #[cfg(feature = "online_sources")]
                 account_host: if category == SettingsCategory::Accounts {account_host::AccountHost::new(cx)} else {None},
 
@@ -2006,6 +2008,14 @@ impl OriginalSettings {
             "settingsBackup.export"=>self.open_transfer(TransferOperation::Export,cx),
             "settingsBackup.import"=>self.open_transfer(TransferOperation::Import,cx),
             "settings.resetDefaults"=>self.open_transfer(TransferOperation::Reset,cx),
+            "library.healthCheck"=>{
+                if let Some(view)=self.library_health.clone(){
+                    view.update(cx,|view,cx|view.reopen(cx));
+                }else{
+                    self.library_health=Some(super::library_health::LibraryHealth::new(cx));
+                }
+                cx.notify();
+            }
             "library.analyzeDuplicates"=>{
                 if self.duplicate_analysis.as_ref().is_none_or(|view|!view.read(cx).is_open()){
                     self.duplicate_analysis=Some(super::duplicate_analysis::DuplicateAnalysis::new(cx));
@@ -2362,6 +2372,7 @@ impl OriginalSettings {
             r.key,
             "library.addFolder"
                 | "library.analyzeDuplicates"
+                | "library.healthCheck"
                 | "library.rescan"
                 | "library.clearIndex"
                 | "source.manage"
@@ -2830,6 +2841,9 @@ impl Render for OriginalSettings {
         if category==SettingsCategory::Appearance&&s.interface.background_mode==BackgroundMode::Wallpaper&&let Some(picker)=self.wallpaper_picker.clone(){cx.global::<crate::ui::components::modal::ModalActive>().mark(window.window_handle().window_id());page=page.child(picker);}
         if category==SettingsCategory::Library && let Some(analysis)=self.duplicate_analysis.clone(){
             page=page.child(analysis);
+        }
+        if category==SettingsCategory::Library && let Some(health)=self.library_health.clone(){
+            if health.read(cx).is_open(){page=page.child(health);}
         }
         if category == SettingsCategory::Sources && let Some(manager) = self.source.clone() {
             page=page.child(manager);

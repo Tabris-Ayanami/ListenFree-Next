@@ -254,6 +254,20 @@ pub(super) const GROUPS: &[Group] = &[
                 initial: L("扫描", "Scan"),
                 conditional: "",
             },
+            // User-authorized intelligent library addition, separate from
+            // the original duplicate analyzer and with no automatic writes.
+            RowSpec {
+                key: "library.healthCheck",
+                title: L("曲库健康检查", "Library health check"),
+                detail: L(
+                    "只读查看未登记歌手、专辑、封面、歌词和文件可访问性。",
+                    "Inspect indexed artist, album, artwork, lyrics and file availability without changing files.",
+                ),
+                kind: Kind::Action,
+                options: &[],
+                initial: L("检查", "Check"),
+                conditional: "",
+            },
             RowSpec {
                 key: "library.analyzeDuplicates",
                 title: L("合并重复歌曲", "Merge duplicate tracks"),
@@ -1805,7 +1819,7 @@ mod tests {
                 assert!(!row.title.0.is_empty());
             }
         }
-        assert_eq!(keys.len(), 109);
+        assert_eq!(keys.len(), 110);
         assert!(GROUPS.iter().any(|group| group.rows.windows(3).any(|rows|
             rows[0].key == "lyrics.karaokeEnabled"
                 && rows[1].key == "lyrics.glowColor"
