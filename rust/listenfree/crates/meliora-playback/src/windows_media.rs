@@ -334,8 +334,12 @@ async fn overwrite_thumbnail_stream(stream: &InMemoryRandomAccessStream, png: &[
     stream.Seek(0)?;
     // DataWriter owns its output stream. Explicitly detach before dropping
     // the writer so that the shell's retained backing stream stays open.
-    let output = stream.GetOutputStreamAt(0)?;
-    let writer = DataWriter::CreateDataWriter(&output)?;
+    // IOutputStream is not Send. Keep its handle out of the async future;
+    // the agile DataWriter retains the stream through StoreAsync/FlushAsync.
+    let writer = {
+        let output = stream.GetOutputStreamAt(0)?;
+        DataWriter::CreateDataWriter(&output)?
+    };
     writer.WriteBytes(png)?;
     let stored = writer.StoreAsync()?.await?;
     anyhow::ensure!(stored as usize == png.len(), "SMTC thumbnail short write");

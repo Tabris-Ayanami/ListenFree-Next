@@ -1,4 +1,5 @@
 name: Check Windows background media integration
+# Recheck WinRT thumbnail writer after limiting IOutputStream to a synchronous scope.
 on:
   push:
     branches: [main]
