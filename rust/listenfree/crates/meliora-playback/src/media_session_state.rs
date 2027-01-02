@@ -12,6 +12,7 @@ pub(crate) struct Snapshot {
     pub(crate) path: Option<PathBuf>,
     pub(crate) metadata: Option<Box<Metadata>>,
     pub(crate) art: Option<Arc<[u8]>>,
+    pub(crate) fallback_art: Option<Arc<[u8]>>,
     pub(crate) state: PlaybackState,
     pub(crate) position: u64,
     pub(crate) duration: u64,
@@ -25,6 +26,7 @@ impl Default for Snapshot {
             path: None,
             metadata: None,
             art: None,
+            fallback_art: None,
             state: PlaybackState::Stopped,
             position: 0,
             duration: 0,
@@ -42,6 +44,17 @@ pub(crate) fn same_art(a: &Option<Arc<[u8]>>, b: &Option<Arc<[u8]>>) -> bool {
 }
 
 impl Snapshot {
+    pub(crate) fn effective_art(&self) -> &Option<Arc<[u8]>> {
+        if self.art.as_ref().is_some_and(|v| !v.is_empty()) { &self.art } else { &self.fallback_art }
+    }
+    /// Ignore slow network/DB completions for previous queue occurrences.
+    pub(crate) fn accept_fallback(&mut self, epoch: u64, art: Arc<[u8]>) -> bool {
+        if self.track_epoch != epoch || self.path.is_none() || art.is_empty() {
+            return false;
+        }
+        self.fallback_art = Some(art);
+        true
+    }
     /// Returns true only when the shell has a new authoritative value to apply.
     pub(crate) fn ingest(&mut self, event: &PlaybackEvent) -> bool {
         match event {
@@ -50,6 +63,7 @@ impl Snapshot {
                 self.path = Some(path.clone());
                 self.metadata = None;
                 self.art = None;
+                self.fallback_art = None;
                 self.position = 0;
                 self.duration = 0;
                 true
@@ -59,6 +73,7 @@ impl Snapshot {
                     self.path = None;
                     self.metadata = None;
                     self.art = None;
+                    self.fallback_art = None;
                     self.position = 0;
                     self.duration = 0;
                     self.track_epoch = self.track_epoch.wrapping_add(1);
@@ -66,6 +81,11 @@ impl Snapshot {
                 let changed = self.state != *v || *v == PlaybackState::Stopped;
                 self.state = *v;
                 changed
+            }
+            #[cfg(windows)]
+            PlaybackEvent::SystemMediaTrackDetails { metadata, .. } if self.path.is_some() && self.metadata.is_none() => {
+                self.metadata = Some(metadata.clone());
+                true
             }
             PlaybackEvent::MetadataUpdate(v) if self.path.is_some() => {
                 if self.metadata.as_ref() != Some(v) {
@@ -112,6 +132,27 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn system_artwork_fallback_survives_missing_embedded_and_rejects_old_tracks() {
+        let mut s = Snapshot::default();
+        s.ingest(&PlaybackEvent::SongChanged("a".into()));
+        let a = s.track_epoch;
+        let still: Arc<[u8]> = Arc::from([1u8,2,3]);
+        assert!(s.accept_fallback(a, still.clone()));
+        assert!(same_art(s.effective_art(), &Some(still.clone())));
+        s.ingest(&PlaybackEvent::AlbumArtUpdate(None));
+        assert!(same_art(s.effective_art(), &Some(still.clone())));
+        let embedded: Arc<[u8]> = Arc::from([9u8]);
+        s.ingest(&PlaybackEvent::AlbumArtUpdate(Some(embedded.clone())));
+        assert!(same_art(s.effective_art(), &Some(embedded)));
+        s.ingest(&PlaybackEvent::SongChanged("a".into())); // same path, new occurrence
+        assert!(s.effective_art().is_none());
+        assert!(!s.accept_fallback(a, still.clone()));
+        let b = s.track_epoch;
+        s.ingest(&PlaybackEvent::StateChanged(PlaybackState::Stopped));
+        assert!(!s.accept_fallback(b, still));
+    }
+
     #[test]
     fn shell_reduction_coalesces_position_and_retires_artwork_on_song_and_stop() {
         let mut s = Snapshot::default();

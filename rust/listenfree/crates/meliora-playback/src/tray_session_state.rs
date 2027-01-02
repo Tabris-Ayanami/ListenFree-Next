@@ -54,10 +54,20 @@ impl TrayState {
             (true, true) => app_name.to_owned(),
         }
     }
-    pub(crate) fn toggle_play(&self) -> PlaybackCommand {
-        // The last tray event can lag behind rapid clicks. The audio thread
-        // decides against its actual state at the time of each command.
-        PlaybackCommand::TogglePlayPause
+
+}
+
+// Native menu selections and middle-click dispatch directly to the audio
+// command queue; no tooltip lock, cached playing flag, IPC or GUI required.
+pub(crate) const TRAY_PLAY_PAUSE:usize=1001;
+pub(crate) const TRAY_PREVIOUS:usize=1002;
+pub(crate) const TRAY_NEXT:usize=1003;
+pub(crate) fn tray_transport_command(id:usize)->Option<PlaybackCommand>{
+    match id{
+        TRAY_PLAY_PAUSE=>Some(PlaybackCommand::TogglePlayPause),
+        TRAY_PREVIOUS=>Some(PlaybackCommand::Previous),
+        TRAY_NEXT=>Some(PlaybackCommand::Next),
+        _=>None,
     }
 }
 
@@ -151,13 +161,29 @@ mod tests {
         assert_eq!(state.tooltip("ListenFree Next"), "Diagnostic A — Fixture");
         assert!(!state.ingest(&meta()));
         assert!(!state.ingest(&PlaybackEvent::StateChanged(PlaybackState::Playing)));
-        assert!(matches!(state.toggle_play(), PlaybackCommand::TogglePlayPause));
+        assert!(matches!(tray_transport_command(TRAY_PLAY_PAUSE).unwrap(), PlaybackCommand::TogglePlayPause));
         assert!(state.ingest(&PlaybackEvent::SongChanged(PathBuf::from("next.wav"))));
         assert_eq!(state.tooltip("ListenFree Next"), "ListenFree Next");
         state.ingest(&meta());
         assert!(state.ingest(&PlaybackEvent::StateChanged(PlaybackState::Stopped)));
         assert!(!state.ingest(&meta()));
-        assert!(matches!(state.toggle_play(), PlaybackCommand::TogglePlayPause));
+        assert!(matches!(tray_transport_command(TRAY_PLAY_PAUSE).unwrap(), PlaybackCommand::TogglePlayPause));
+    }
+    #[test]
+    fn native_menu_dispatch_preserves_every_transport_intent() {
+        use PlaybackCommand::*;
+        let (sender,mut receiver)=tokio::sync::mpsc::unbounded_channel();
+        for id in [TRAY_PLAY_PAUSE,TRAY_PLAY_PAUSE,TRAY_PREVIOUS,TRAY_NEXT]{
+            sender.send(tray_transport_command(id).unwrap()).unwrap();
+        }
+        assert!(matches!(receiver.try_recv(),Ok(TogglePlayPause)));
+        assert!(matches!(receiver.try_recv(),Ok(TogglePlayPause)));
+        assert!(matches!(receiver.try_recv(),Ok(Previous)));
+        assert!(matches!(receiver.try_recv(),Ok(Next)));
+        assert!(receiver.try_recv().is_err());
+        assert!(tray_transport_command(1004).is_none());
+        assert!(tray_transport_command(1005).is_none());
+        assert!(tray_transport_command(0).is_none());
     }
     #[test]
     fn unload_preserves_original_interactive_services() {

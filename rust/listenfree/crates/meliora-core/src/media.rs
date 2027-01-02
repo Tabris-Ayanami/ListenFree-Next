@@ -73,6 +73,24 @@ pub fn decode_image_limited(data: &[u8]) -> image::ImageResult<image::DynamicIma
     reader.decode()
 }
 
+/// System media panels accept a single ordinary still image, not the UI's
+/// animated cover/rotation texture. Bound artwork size and normalize BMP/WebP
+/// etc. to a conventional PNG even if the source CDN returns another format.
+#[cfg(any(windows, test))]
+pub fn system_media_thumbnail(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(!data.is_empty() && data.len() <= 16 * 1024 * 1024, "invalid system artwork size");
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image_decode_limits();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode()?.thumbnail(512, 512);
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png)?;
+    Ok(out.into_inner())
+}
+
 /// `path` 承载的是 HTTP(S) URL 而非文件系统位置。
 /// 无条件可用：队列元数据与可用性检查都会查它，与编译进哪个在线音源
 /// feature 无关。
@@ -212,5 +230,23 @@ mod tests {
         let local = r"D:\music\a b.flac";
         let err = anyhow::anyhow!("invalid track URL '{}': x", redact_media_path(local));
         assert!(format!("{err}").contains(local));
+    }
+}
+
+
+#[cfg(test)]
+mod system_media_thumbnail_tests {
+    use super::*;
+    #[test]
+    fn converts_static_art_to_bounded_png_and_rejects_video_or_garbage() {
+        let source = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1024, 512, image::Rgb([23, 127, 205])));
+        let mut input = std::io::Cursor::new(Vec::new());
+        source.write_to(&mut input, image::ImageFormat::Bmp).unwrap();
+        let output = system_media_thumbnail(input.get_ref()).unwrap();
+        assert_eq!(image::guess_format(&output).unwrap(), image::ImageFormat::Png);
+        let decoded = decode_image_limited(&output).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (512, 256));
+        assert!(system_media_thumbnail(b"not static artwork").is_err());
+        assert!(system_media_thumbnail(&[]).is_err());
     }
 }

@@ -575,7 +575,8 @@ fn begin_background_hotkey_handoff(cx:&mut App,main_id:gpui::WindowId) {
             let player=cx.global::<PlaybackInterface>();
             let same_instance=player.remote_background_hotkey_request(CoreBackgroundHotkeyAction::Release{lease:Some(lease)})
                 .ok().flatten().is_some_and(|ticket|ticket.instance()==expected_instance);
-            let core_owns=same_instance&&tray_available() && player.remote_tray_profile().is_some();
+            let core_owns=same_instance&&tray_available() && player.remote_tray_profile().is_some()
+                && player.remote_system_media_owned();
             let secondary=cx.windows().iter().any(|window|window.window_id()!=main_id);
             #[cfg(feature="online_sources")]
             let secondary=secondary||crate::ui::downloads::busy(cx);
@@ -606,7 +607,9 @@ fn begin_background_hotkey_handoff(cx:&mut App,main_id:gpui::WindowId) {
 fn try_detach_to_core(cx: &mut App, main_id: gpui::WindowId) -> bool {
     #[cfg(windows)]
     {
-        let core_owns = tray_available() && cx.global::<PlaybackInterface>().remote_tray_profile().is_some();
+        let player = cx.global::<PlaybackInterface>();
+        let core_owns = tray_available() && player.remote_tray_profile().is_some()
+            && player.remote_system_media_owned();
         let settings = cx.global::<SettingsGlobal>().model.read(cx);
         let global_keys = settings.interface.global_shortcuts_enabled || global_hotkeys_enabled() || hotkey_handoff_busy();
         let desktop_lyrics = settings.interface.desktop_lyrics;

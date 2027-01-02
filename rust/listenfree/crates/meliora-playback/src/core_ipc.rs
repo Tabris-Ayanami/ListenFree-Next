@@ -6,7 +6,8 @@ pub(crate) mod broker;
 pub mod client_session;
 mod catalog;
 pub use catalog::catalog_profile_identity;
-use catalog::{CatalogBinding, CatalogWorker};
+pub(crate) use catalog::CatalogBinding;
+use catalog::CatalogWorker;
 mod history;
 use history::HistoryWriter;
 mod endpoint;
@@ -1549,8 +1550,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
     #[cfg(windows)]
     let tray_events = tray_service.as_ref().map(|service| service.events());
     #[cfg(windows)]
-    let media_service = if catalog.is_some() {
-        match crate::windows_media_service::CoreMediaService::start(sender.clone()) {
+    let media_service = if let Some(binding) = catalog.as_ref() {
+        match crate::windows_media_service::CoreMediaService::start(sender.clone(), binding.clone()) {
             Ok(service) => Some(service),
             Err(error) => {tracing::warn!("core SMTC remains unavailable; GUI fallback: {error}");None}
         }
@@ -1765,6 +1766,8 @@ fn serve_bound(profile: &Path, authorized_source_profile: Option<[u8; 32]>, cata
                     }
                     // The headless process owns no textures and never transports PCM.
                     PlaybackEvent::AlbumArtUpdate(_) => continue,
+                    #[cfg(windows)]
+                    PlaybackEvent::SystemMediaTrackDetails { .. } => continue,
                     _ => {}
                 }
                 state.cursor = state.cursor.wrapping_add(1);

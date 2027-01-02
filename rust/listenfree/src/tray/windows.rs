@@ -17,7 +17,7 @@
 
 use meliora_core::sync::RecoveredMutex;
 use meliora_playback::{
-    windows_tray_service::{activation_title, NativeTrayIcon, GUI_TRAY_CLASS, GUI_TOGGLE, GUI_SETTINGS, GUI_QUIT_PLAYER, GUI_VISIBLE},
+    windows_tray_service::{activation_title, NativeTrayIcon, GUI_TRAY_CLASS, GUI_TOGGLE, GUI_SETTINGS, GUI_QUIT_PLAYER, GUI_VISIBLE, GUI_MAIN_WINDOW_PROPERTY},
     write_tray_tip as write_tip,
 };
 
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use windows::{
     Win32::{
-        Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Shell::{
@@ -45,7 +45,7 @@ use windows::{
                 GetWindowThreadProcessId, HICON, HMENU, HWND_MESSAGE,
                 IsIconic, IsWindowVisible, MF_SEPARATOR, MF_STRING,
                 PostMessageW, RegisterClassW, RegisterWindowMessageW,
-                SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, TPM_RETURNCMD,
+                SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetPropW, RemovePropW, ShowWindowAsync, TPM_RETURNCMD,
                 TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_DESTROY, WM_LBUTTONUP,
                 WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
             },
@@ -64,6 +64,7 @@ static TRAY_TX: OnceLock<Sender<TrayCommand>> = OnceLock::new();
 /// 主窗口 HWND（供菜单标签判断显隐）。显隐/轮询命令经 gpui 路径刷新。
 static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 static CORE_RELAY: AtomicBool = AtomicBool::new(false);
+static CORE_RELAY_HWND: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_ICON_ENABLED: AtomicBool = AtomicBool::new(false);
 mod hotkeys;
 pub(crate) use hotkeys::{global_hotkeys_available, global_hotkeys_enabled, replace_global_hotkeys, global_hotkey_event_current, global_hotkey_error, global_hotkeys_bindings};
@@ -326,6 +327,8 @@ impl Drop for WindowsTray {
     fn drop(&mut self) {
         hotkeys::clear_receiver(self.hwnd);
         CORE_RELAY.store(false, Ordering::Release);
+        CORE_RELAY_HWND.store(0, Ordering::Release);
+        if !self.owns_icon { let _=unsafe{RemovePropW(self.hwnd, GUI_MAIN_WINDOW_PROPERTY)}; }
         LOCAL_ICON_ENABLED.store(false,Ordering::Release);
         unsafe {
             if self.owns_icon {
@@ -372,6 +375,7 @@ pub(super) fn init(tx: Sender<TrayCommand>, core_profile: Option<&std::path::Pat
     if core_profile.is_some() {
         // Core owns exactly one native icon. Retain only the profile-scoped
         // activation/hotkey receiver in this visible GUI process.
+        CORE_RELAY_HWND.store(hwnd.0 as usize, Ordering::Release);
         CORE_RELAY.store(true, Ordering::Release);
         hotkeys::set_receiver(hwnd);
         return Some(WindowsTray { hwnd, icon: RefCell::new(None), owns_icon: false, style: Cell::new(TrayIconStyle::Auto) });
@@ -390,10 +394,21 @@ pub(super) fn init(tx: Sender<TrayCommand>, core_profile: Option<&std::path::Pat
     Some(WindowsTray { hwnd, icon:RefCell::new(None), owns_icon:true, style:Cell::new(TrayIconStyle::Auto) })
 }
 
+/// Share the actual main HWND as a read-only hint on the relay window.
+fn record_main_hwnd(hwnd:HWND) {
+    MAIN_HWND.store(hwnd.0 as usize,Ordering::Relaxed);
+    let relay=CORE_RELAY_HWND.load(Ordering::Acquire);
+    if relay!=0{
+        if let Err(error)=unsafe{SetPropW(HWND(relay as *mut _),GUI_MAIN_WINDOW_PROPERTY,Some(HANDLE(hwnd.0)))}{
+            tracing::warn!(%error,"could not publish tray window visibility hint");
+        }
+    }
+}
+
 /// 记录主窗口句柄（菜单标签的显隐判断用；不改变任何行为）。
 pub(super) fn note_main_window(window: &gpui::Window) {
     if let Some(hwnd) = window_hwnd(window) {
-        MAIN_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+        record_main_hwnd(hwnd);
     }
 }
 
@@ -401,7 +416,7 @@ pub(super) fn show_window(window: &mut gpui::Window) {
     let Some(hwnd) = window_hwnd(window) else {
         return;
     };
-    MAIN_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+    record_main_hwnd(hwnd);
     // 异步显示：`ShowWindow` 会在同线程**同步派发** WM_ACTIVATE / WM_SIZE /
     // WM_MOVE / WM_MOUSEMOVE 进我们自己的 wndproc，而本函数处在 App 借用期内
     // （托盘命令经 `cx.update(|cx| handle_command(..))` 执行）——gpui 的
@@ -426,7 +441,7 @@ pub(super) fn hide_window(window: &mut gpui::Window) {
     let Some(hwnd) = window_hwnd(window) else {
         return;
     };
-    MAIN_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+    record_main_hwnd(hwnd);
     // 同 `show_window`：隐藏也是异步投递，避免同步派发在 App 借用期内重入
     // gpui 回调并被丢弃（audit-2026-10-22 P3-19）。隐藏的可见性判断
     // （`window_visible` / 菜单标签）都发生在用户操作时，晚一拍无妨。

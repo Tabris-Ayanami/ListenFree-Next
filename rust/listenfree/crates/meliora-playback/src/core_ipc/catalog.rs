@@ -29,7 +29,7 @@ pub fn catalog_profile_identity(data_dir: &Path) -> Result<[u8; 32]> {
 }
 
 #[derive(Clone)]
-pub(super) struct CatalogBinding {
+pub(crate) struct CatalogBinding {
     root: PathBuf,
     pub identity: [u8; 32],
 }
@@ -109,6 +109,21 @@ impl CatalogBinding {
             .await
             .context("open read-only GUI catalog")?;
         Ok(Some(pool))
+    }
+    /// The native media session can use an indexed local still if the
+    /// decoder has no embedded cover. Match the exact track location and
+    /// fetch the existing small thumbnail, not the full image or video.
+    #[cfg(windows)]
+    pub(crate) async fn static_thumbnail(&self, path: &Path, io: Arc<tokio::sync::Semaphore>) -> Result<Option<Vec<u8>>> {
+        if !super::is_local_path(path) { return Ok(None); }
+        let Some(pool) = self.open(io).await? else { return Ok(None); };
+        let thumb = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT w.thumb FROM track t LEFT JOIN album a ON a.id=t.album_id
+             JOIN artwork w ON w.id=COALESCE(t.artwork_id,a.artwork_id)
+             WHERE t.location=? AND length(w.thumb) BETWEEN 1 AND 4194304 LIMIT 1")
+            .bind(path.to_string_lossy().as_ref()).fetch_optional(&pool).await;
+        pool.close().await;
+        Ok(thumb?)
     }
     /// Read-only resolution against the bound GUI profile. No client path or
     /// unverified destination ever enters the core command stream.

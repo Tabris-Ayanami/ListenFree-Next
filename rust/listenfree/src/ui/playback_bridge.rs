@@ -86,6 +86,8 @@ pub fn start_broadcast(interface: &mut PlaybackInterface, app: &mut App) {
                         }
                         metadata_model.write(cx, *v);
                     }
+                    #[cfg(windows)]
+                    PlaybackEvent::SystemMediaTrackDetails { .. } => {}
                     PlaybackEvent::AlbumArtUpdate(v) => {
                         albumart_model.update(cx, |m, cx| {
                             if let Some(v) = v {

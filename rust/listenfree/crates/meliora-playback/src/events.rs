@@ -204,6 +204,10 @@ pub enum PlaybackEvent {
     /// MediaProvider 给出了供 UI 消费的新专辑封面图。用 `Arc` 让字节在多个
     /// models 之间共享，而不是每个处理者各拷一份。
     AlbumArtUpdate(Option<Arc<[u8]>>),
+    /// Core-only static public-catalog artwork for the exact just-announced
+    /// queue occurrence. No raw playback URL or UI dynamic frame.
+    #[cfg(windows)]
+    SystemMediaTrackDetails { metadata: Box<Metadata>, cover: Option<String> },
     /// 当前文件的播放位置已变更，单位毫秒。
     PositionChanged(u64),
     /// 线程内随机播放被开启或关闭时的通知。

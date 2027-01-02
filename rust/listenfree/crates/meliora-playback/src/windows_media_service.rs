@@ -1,6 +1,7 @@
 //! Independent Windows SMTC owner. Hidden non-rendering HWND, one message
 //! pump, latest authoritative state, and no GPUI/GPU or PCM in the service.
 use crate::{
+    core_ipc::{CatalogBinding, is_local_path},
     events::{PlaybackCommand, PlaybackEvent},
     media_session_state::{Snapshot, same_art},
     windows_media::WindowsMediaController,
@@ -53,11 +54,26 @@ impl Drop for Wake {
 
 struct Shared {
     snapshot: Mutex<Snapshot>,
+    catalog: CatalogBinding,
+    io: Arc<tokio::sync::Semaphore>,
+    artwork_task: Mutex<Option<tokio::task::AbortHandle>>,
     wake: Wake,
     stop: AtomicBool,
 }
 #[derive(Clone)]
 pub(crate) struct MediaEvents(Arc<Shared>);
+enum StaticSource {
+    Local(std::path::PathBuf),
+    #[cfg(feature = "online_sources")]
+    Catalog(String),
+}
+impl Shared {
+    fn cancel_artwork(&self) {
+        if let Some(task) = self.artwork_task.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            task.abort();
+        }
+    }
+}
 impl MediaEvents {
     pub(crate) fn publish(&self, event: &PlaybackEvent) {
         if self.0.stop.load(Ordering::Acquire) {
@@ -65,12 +81,56 @@ impl MediaEvents {
         }
         let mut s = self.0.snapshot.lock().unwrap_or_else(|p| p.into_inner());
         let changed = s.ingest(event);
+        let epoch = s.track_epoch;
+        let source = match event {
+            PlaybackEvent::SongChanged(path) if is_local_path(path) =>
+                Some(StaticSource::Local(path.clone())),
+            #[cfg(feature = "online_sources")]
+            PlaybackEvent::SystemMediaTrackDetails { cover: Some(url), .. } if s.path.is_some() =>
+                Some(StaticSource::Catalog(url.clone())),
+            _ => None
+        };
         drop(s);
+        if matches!(event, PlaybackEvent::SongChanged(_) | PlaybackEvent::StateChanged(crate::thread::PlaybackState::Stopped)) {
+            self.0.cancel_artwork();
+        }
         if changed {
             self.0.wake.notify();
         }
+        if let Some(source) = source {
+            self.request_artwork(epoch, source);
+        }
+    }
+
+    fn request_artwork(&self, epoch: u64, source: StaticSource) {
+        // Only one request for the current identity. Do not put network,
+        // database, image decoding, or any shell call on the audio/IPC pump.
+        self.0.cancel_artwork();
+        let shared = Arc::downgrade(&self.0);
+        let catalog = self.0.catalog.clone();
+        let io = self.0.io.clone();
+        let task = meliora_core::RUNTIME.spawn(async move {
+            let fetch = async move {
+                match source {
+                    StaticSource::Local(path) => catalog.static_thumbnail(&path, io).await.ok().flatten(),
+                    #[cfg(feature = "online_sources")]
+                    StaticSource::Catalog(url) =>
+                        meliora_core::online_sources::catalog_search::fetch_catalog_cover_cached(&url)
+                            .await.ok().flatten().map(|bytes| bytes.to_vec()),
+                }
+            };
+            let Ok(Some(bytes)) = tokio::time::timeout(Duration::from_secs(15), fetch).await else { return; };
+            let Some(shared) = shared.upgrade() else { return; };
+            if shared.stop.load(Ordering::Acquire) { return; }
+            let mut snapshot = shared.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            let changed = snapshot.accept_fallback(epoch, Arc::from(bytes));
+            drop(snapshot);
+            if changed { shared.wake.notify(); }
+        });
+        *self.0.artwork_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.abort_handle());
     }
 }
+
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -89,9 +149,12 @@ pub(crate) struct CoreMediaService {
     done: mpsc::Receiver<()>,
 }
 impl CoreMediaService {
-    pub(crate) fn start(sender: UnboundedSender<PlaybackCommand>) -> anyhow::Result<Self> {
+    pub(crate) fn start(sender: UnboundedSender<PlaybackCommand>, catalog: CatalogBinding) -> anyhow::Result<Self> {
         let shared = Arc::new(Shared {
             snapshot: Mutex::new(Snapshot::default()),
+            catalog,
+            io: Arc::new(tokio::sync::Semaphore::new(1)),
+            artwork_task: Mutex::new(None),
             wake: Wake::new()?,
             stop: AtomicBool::new(false),
         });
@@ -120,6 +183,7 @@ impl CoreMediaService {
     }
     pub(crate) fn finish(self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.cancel_artwork();
         self.shared.wake.notify();
         let _ = self.done.recv_timeout(Duration::from_secs(2));
     }
@@ -127,6 +191,7 @@ impl CoreMediaService {
 impl Drop for CoreMediaService {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.cancel_artwork();
         self.shared.wake.notify();
     }
 }
@@ -178,13 +243,8 @@ fn run(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            if let Err(error) =
-                futures::executor::block_on(apply(&mut controller, &previous, &next))
-            {
-                tracing::warn!("independent SMTC state update failed: {error}");
-            } else {
-                previous = next;
-            }
+            futures::executor::block_on(apply(&mut controller, &previous, &next));
+            previous = next;
         } else if result.0 == WAIT_OBJECT_0.0 + 1 {
             let mut message = MSG::default();
             while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -206,48 +266,58 @@ fn run(
     Ok(())
 }
 
-async fn apply(
-    controller: &mut WindowsMediaController,
-    old: &Snapshot,
-    new: &Snapshot,
-) -> anyhow::Result<()> {
-    let reset = old.track_epoch != new.track_epoch || (old.art.is_some() && new.art.is_none());
+// Individual shell operations may fail independently. In particular,
+ // an unsupported cover must never prevent pause/seek/next status updates.
+fn report(result: anyhow::Result<()>, field: &str) {
+    if let Err(error) = result {
+        tracing::warn!(%error, field, "independent SMTC update failed");
+    }
+}
+
+async fn apply(controller: &mut WindowsMediaController, old: &Snapshot, new: &Snapshot) {
+    let reset = old.track_epoch != new.track_epoch;
+    // New track retires all previous presentation, then send transport first.
     if reset {
         if let Some(path) = &new.path {
-            let path = if meliora_core::media::is_http_path(path) {
-                std::path::Path::new("Online track")
-            } else {
-                path.as_path()
-            };
-            controller.new_file(path).await?;
+            let online = !is_local_path(path);
+            let path = if online { std::path::Path::new("Online track") } else { path.as_path() };
+            report(controller.new_file(path).await, "track");
         } else {
-            controller.clear()?;
+            report(controller.clear(), "clear");
         }
+    }
+    if reset || old.state != new.state {
+        report(controller.playback_state_changed(new.state).await, "state");
+    }
+    if reset || old.position != new.position || old.duration != new.duration {
+        report(controller.timeline_changed(new.duration, new.position).await, "timeline");
+    }
+    if reset || old.repeat != new.repeat {
+        report(controller.repeat_state_changed(new.repeat).await, "repeat");
+    }
+    if reset || old.shuffle != new.shuffle {
+        report(controller.shuffle_state_changed(new.shuffle).await, "shuffle");
     }
     if reset || old.metadata != new.metadata {
         if let Some(meta) = &new.metadata {
-            controller.metadata_changed(meta).await?;
+            report(controller.metadata_changed(meta).await, "metadata");
         }
     }
-    if reset || !same_art(&old.art, &new.art) {
-        if let Some(cover) = &new.art {
-            controller.album_art_changed(cover).await?;
+    if reset || !same_art(old.effective_art(), new.effective_art())
+        || (!controller.has_artwork() && !same_art(&old.fallback_art, &new.fallback_art)) {
+        if let Some(cover) = new.effective_art() {
+            let result = controller.album_art_changed(cover).await;
+            // If a corrupt embedded picture fails and the bound static
+            // catalog/library still is available, prefer the usable still.
+            if result.is_err() && new.art.is_some()
+                && let Some(fallback) = &new.fallback_art
+                && !Arc::ptr_eq(cover, fallback) {
+                report(controller.album_art_changed(fallback).await, "fallback artwork");
+            } else {
+                report(result, "artwork");
+            }
+        } else if old.effective_art().is_some() && !reset {
+            report(controller.clear_artwork(), "clear artwork");
         }
     }
-    if reset || old.duration != new.duration {
-        controller.duration_changed(new.duration).await?;
-    }
-    if reset || old.position != new.position || old.duration != new.duration {
-        controller.position_changed(new.position).await?;
-    }
-    if reset || old.repeat != new.repeat {
-        controller.repeat_state_changed(new.repeat).await?;
-    }
-    if reset || old.shuffle != new.shuffle {
-        controller.shuffle_state_changed(new.shuffle).await?;
-    }
-    if reset || old.state != new.state {
-        controller.playback_state_changed(new.state).await?;
-    }
-    Ok(())
 }

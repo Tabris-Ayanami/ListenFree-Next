@@ -3045,7 +3045,33 @@ impl PlaybackThread {
             self.engine.clear_prepare_failure_cooldown();
         }
         // Err 只代表 UI（连同它的接收端）已经没了
+        #[cfg(all(windows, feature = "online_sources"))]
+        let system_details = if self.core_history.is_some()
+            && self.restored_online_path.is_none()
+            && matches!(&event, PlaybackEvent::SongChanged(_))
+        {
+            let queue = self.queue.core_queue_snapshot();
+            self.queue.current_position().and_then(|i| queue.get(i)).and_then(|item| {
+                use meliora_core::online_sources::OnlineIdentity;
+                let identity = item.online_identity()?;
+                let (name, artist, _, _) = item.persisted_display()?;
+                let album = match identity {
+                    OnlineIdentity::AuthorizedLx(track) => Some(track.album().to_owned()).filter(|v| !v.is_empty()),
+                    _ => None,
+                };
+                Some(PlaybackEvent::SystemMediaTrackDetails {
+                    metadata: Box::new(meliora_core::media::metadata::Metadata {
+                        name, artist, album, ..Default::default()
+                    }),
+                    cover: item.catalog_cover().map(str::to_owned),
+                })
+            })
+        } else { None };
         let _ = self.events_tx.send(event);
+        #[cfg(all(windows, feature = "online_sources"))]
+        if let Some(details) = system_details {
+            let _ = self.events_tx.send(details);
+        }
     }
 }
 

@@ -36,15 +36,10 @@ pub struct WindowsMediaController {
     display: SystemMediaTransportControlsDisplayUpdater,
     timeline: SystemMediaTransportControlsTimelineProperties,
     cmd_tx: WeakCommand,
-    /// SMTC 缩略图的常驻后备流，每次更新都就地覆写。每首曲目都重建一个全新的
-    /// InMemoryRandomAccessStream + DataWriter，会让被替换掉的缩略图链交给延后的
-    /// COM 回收，长时间后台会话里每首曲目漏掉几 MB（与 [mem] 探针的每曲爬升吻合）。
-    /// 一条长生命周期的流让 shell 的引用保持稳定，封面字节数也有界。
-    ///
-    /// 只保留流；DataWriter 每次更新重建。它的写入位置会活过 StoreAsync，而这个
-    /// 绑定不暴露任何 reset，所以复用同一个 writer 会把每首曲目的封面追加到已截断
-    /// 末尾之后，后备流按每曲一个封面大小增长——即流改成常驻之后又复现的那条每曲
-    /// 爬升。新建的 writer 位置恒为 0，store 之后的 SetSize 把流钉成恰好封面的长度。
+    duration_seconds: u64,
+    artwork_present: bool,
+    /// Reuse one static, capped backing stream rather than retaining a new
+    /// large WinRT image chain per song. Writers detach after each overwrite.
     album_art_stream: Option<InMemoryRandomAccessStream>,
 }
 
@@ -108,10 +103,11 @@ impl WindowsMediaController {
                     return Ok(());
                 };
 
-                // TimeSpan 以 100ns 为最小单位计量
-                let _ = cmd_tx.send(PlaybackCommand::Seek(
-                    position.Duration as f64 / 10_000_000.0,
-                ));
+                // TimeSpan 以 100ns 为最小单位计量. Unknown/live timeline
+                // has seek bounds of zero; ignore a negative/invalid request.
+                if position.Duration >= 0 {
+                    cmd_tx.send(PlaybackCommand::Seek(position.Duration as f64 / 10_000_000.0));
+                }
 
                 Ok(())
             }))?;
@@ -177,6 +173,8 @@ impl WindowsMediaController {
             timeline,
             cmd_tx: WeakCommand(cmd_tx.downgrade()),
             album_art_stream: None,
+            duration_seconds: 0,
+            artwork_present: false,
         };
 
         controller.connect_events()?;
@@ -187,23 +185,23 @@ impl WindowsMediaController {
 
 impl WindowsMediaController {
     pub async fn position_changed(&mut self, new_position: u64) -> anyhow::Result<()> {
-        self.timeline
-            .SetPosition(Duration::from_secs(new_position).into())?;
-        self.controls.UpdateTimelineProperties(&self.timeline)?;
-
-        Ok(())
+        self.timeline_changed(self.duration_seconds, new_position).await
     }
     pub async fn duration_changed(&mut self, new_duration: u64) -> anyhow::Result<()> {
-        self.timeline.SetStartTime(Duration::from_secs(0).into())?;
-        self.timeline
-            .SetMinSeekTime(Duration::from_secs(0).into())?;
-        self.timeline
-            .SetMaxSeekTime(Duration::from_secs(new_duration).into())?;
-        self.timeline
-            .SetEndTime(Duration::from_secs(new_duration).into())?;
-        self.timeline.SetPosition(Duration::from_secs(0).into())?;
+        self.timeline_changed(new_duration, 0).await
+    }
+    /// Publish one coherent timeline, rather than announcing a zero position
+    /// separately when duration changes. Unknown/live duration is not seekable.
+    pub async fn timeline_changed(&mut self, duration: u64, position: u64) -> anyhow::Result<()> {
+        self.duration_seconds = duration;
+        let zero = Duration::ZERO.into();
+        let end = Duration::from_secs(duration).into();
+        self.timeline.SetStartTime(zero)?;
+        self.timeline.SetMinSeekTime(zero)?;
+        self.timeline.SetMaxSeekTime(end)?;
+        self.timeline.SetEndTime(end)?;
+        self.timeline.SetPosition(Duration::from_secs(position.min(duration)).into())?;
         self.controls.UpdateTimelineProperties(&self.timeline)?;
-
         Ok(())
     }
 
@@ -215,9 +213,7 @@ impl WindowsMediaController {
         // 整次更新只取一次 MusicProperties()：每次调用都会构建一个新的 WinRT 对象。
         // 属性写入顺序不变；getter 失败时整次更新直接跳过，而不是让控制器任务
         // panic（下一个播放事件会重试）。
-        let Ok(music) = self.display.MusicProperties() else {
-            return Ok(());
-        };
+        let music = self.display.MusicProperties()?;
 
         if let Some(title) = &metadata.name {
             music.SetTitle(&HSTRING::from(title))?;
@@ -244,34 +240,30 @@ impl WindowsMediaController {
         Ok(())
     }
 
-    pub async fn album_art_changed(&mut self, album_art: &[u8]) -> anyhow::Result<()> {
-        if album_art.is_empty() {
-            return Ok(());
-        }
-        // 就地覆写常驻的缩略图后备流，而不是每首曲目新建一个
-        // InMemoryRandomAccessStream：shell 的引用保持稳定，封面字节数也有界。
-        // DataWriter 每次更新重建（见字段注释），store 之后立刻丢弃；SetSize 把流
-        // 钉成恰好封面的长度，因此也不会留下过期的尾部。
-        let stream = match self.album_art_stream.as_ref() {
-            Some(stream) => stream.clone(),
-            None => {
-                let stream = InMemoryRandomAccessStream::new()
-                    .map_err(|_| anyhow::anyhow!("could not create RAS"))?;
-                self.album_art_stream = Some(stream.clone());
-                stream
-            }
-        };
-        stream.SetSize(0)?;
-        stream.Seek(0)?;
-        let writer = DataWriter::CreateDataWriter(&stream)?;
-        writer.WriteBytes(album_art)?;
-        writer.StoreAsync()?.await?;
-        stream.SetSize(album_art.len() as u64)?;
-        let reference = RandomAccessStreamReference::CreateFromStream(&stream)?;
+    pub fn has_artwork(&self) -> bool { self.artwork_present }
 
+    pub async fn album_art_changed(&mut self, album_art: &[u8]) -> anyhow::Result<()> {
+        self.artwork_present = false;
+        // Only a bounded, normalized static image is delivered to Windows.
+        // No animated video, GPU texture, network URL or dynamic rotation.
+        let png = meliora_core::media::system_media_thumbnail(album_art)?;
+        let stream = match self.album_art_stream.take() {
+            Some(stream) => stream,
+            None => InMemoryRandomAccessStream::new()?,
+        };
+        overwrite_thumbnail_stream(&stream, &png).await?;
+        let reference = RandomAccessStreamReference::CreateFromStream(&stream)?;
         self.display.SetThumbnail(&reference)?;
         self.display.Update()?;
+        self.album_art_stream = Some(stream);
+        self.artwork_present = true;
+        Ok(())
+    }
 
+    pub fn clear_artwork(&mut self) -> anyhow::Result<()> {
+        self.artwork_present = false;
+        self.display.SetThumbnail(None::<&RandomAccessStreamReference>)?;
+        self.display.Update()?;
         Ok(())
     }
 
@@ -305,6 +297,7 @@ impl WindowsMediaController {
         Ok(())
     }
     pub async fn new_file(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.artwork_present = false;
         self.display.ClearAll()?;
         self.display.SetType(MediaPlaybackType::Music)?;
         // 以 ".." 结尾的路径没有文件名，非 UTF-8 的名字会让 `to_str()` 失败；任一处
@@ -314,15 +307,14 @@ impl WindowsMediaController {
         let title_string = HSTRING::from(file_name.to_string_lossy().as_ref());
         // 与 metadata_changed 同理：MusicProperties() 失败时跳过这次更新，而不是让
         // 控制器任务 panic。
-        let Ok(music) = self.display.MusicProperties() else {
-            return Ok(());
-        };
+        let music = self.display.MusicProperties()?;
         music.SetTitle(&title_string)?;
         self.display.Update()?;
 
         Ok(())
     }
     pub fn clear(&mut self) -> anyhow::Result<()> {
+        self.artwork_present = false;
         self.display.ClearAll()?;
         self.display.Update()?;
         self.controls
@@ -331,5 +323,56 @@ impl WindowsMediaController {
     }
     pub fn deactivate(&self) {
         let _ = self.controls.SetIsEnabled(false);
+    }
+}
+
+
+// Kept outside the controller so native tests can validate the actual WinRT
+// stream-write contract without registering a desktop SMTC session.
+async fn overwrite_thumbnail_stream(stream: &InMemoryRandomAccessStream, png: &[u8]) -> anyhow::Result<()> {
+    stream.SetSize(0)?;
+    stream.Seek(0)?;
+    // DataWriter owns its output stream. Explicitly detach before dropping
+    // the writer so that the shell's retained backing stream stays open.
+    let output = stream.GetOutputStreamAt(0)?;
+    let writer = DataWriter::CreateDataWriter(&output)?;
+    writer.WriteBytes(png)?;
+    let stored = writer.StoreAsync()?.await?;
+    anyhow::ensure!(stored as usize == png.len(), "SMTC thumbnail short write");
+    anyhow::ensure!(writer.FlushAsync()?.await?, "SMTC thumbnail flush failed");
+    let _ = writer.DetachStream()?;
+    stream.SetSize(png.len() as u64)?;
+    stream.Seek(0)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::{Storage::Streams::DataReader, Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}};
+
+    #[test]
+    fn native_thumbnail_stream_rewinds_and_can_be_reused() {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap(); }
+        struct Apartment;
+        impl Drop for Apartment { fn drop(&mut self) { unsafe { RoUninitialize() } } }
+        let _apartment = Apartment;
+        futures::executor::block_on(async {
+            let stream = InMemoryRandomAccessStream::new().unwrap();
+            for sample in [&[1u8,2,3,4,5][..], &[9u8,8][..]] {
+                overwrite_thumbnail_stream(&stream, sample).await.unwrap();
+                assert_eq!(stream.Size().unwrap(), sample.len() as u64);
+                assert_eq!(stream.Position().unwrap(), 0);
+                let reference = RandomAccessStreamReference::CreateFromStream(&stream).unwrap();
+                let readable = reference.OpenReadAsync().unwrap().await.unwrap();
+                let input = readable.GetInputStreamAt(0).unwrap();
+                let reader = DataReader::CreateDataReader(&input).unwrap();
+                assert_eq!(reader.LoadAsync(sample.len() as u32).unwrap().await.unwrap(), sample.len() as u32);
+                let mut actual = vec![0u8; sample.len()];
+                reader.ReadBytes(&mut actual).unwrap();
+                let _ = reader.DetachStream().unwrap();
+                assert_eq!(&actual[..], sample);
+            }
+        });
     }
 }
