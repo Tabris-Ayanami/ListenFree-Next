@@ -1,0 +1,66 @@
+name: Windows release v1.4.2
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-v1.4.2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: listenfree-release-v1.4.2
+  cancel-in-progress: false
+jobs:
+  build-and-package:
+    if: github.repository == 'Tabris-Ayanami/ListenFree-Next' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      RELEASE_COMMIT: ${{ github.sha }}
+      RELEASE_TAG: v1.4.2
+    steps:
+      - name: Check out exact release source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup target add x86_64-pc-windows-msvc --toolchain 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust target installation failed' }
+      - name: Build Windows x64 MSVC stable binaries and native HLSL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne $env:RELEASE_COMMIT) { throw 'Unexpected source' }
+          ./scripts/build-listenfree-windows.ps1 -Stable -Profile release -Jobs 3 -OutputDirectory artifacts/v1-bundle
+      - name: Package stable binaries using Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path -LiteralPath $compiler)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+          if (!(Test-Path -LiteralPath $compiler)) { throw 'Inno Setup missing' }
+          ./scripts/package-listenfree-windows.ps1 -Bundle artifacts/v1-bundle -OutputDirectory artifacts/v1-installer -Compiler $compiler
+          $setup = Get-Item -LiteralPath artifacts/v1-installer/ListenFree-Next-v1.4.2-windows-x64-setup.exe
+          $digest = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
+          if ((Get-Content artifacts/v1-installer/SHA256SUMS.txt -Raw).Trim() -ne "$digest  $($setup.Name)") { throw 'Checksum mismatch' }
+          Write-Host "Verified installer: $($setup.Name), $($setup.Length) bytes, SHA-256 $digest"
+      - name: Preserve exact installer for publishing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: listenfree-v1.4.2-verified-installer
+          path: |
+            artifacts/v1-installer/ListenFree-Next-v1.4.2-windows-x64-setup.exe
+            artifacts/v1-installer/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
